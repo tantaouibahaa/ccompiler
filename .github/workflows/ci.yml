@@ -25,3 +25,6 @@ jobs:
 
       - name: Tests under ASan + UBSan
         run: make check
+
+      - name: Showcase programs
+        run: make showcase
