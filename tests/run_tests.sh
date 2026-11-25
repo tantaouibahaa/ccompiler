@@ -12,6 +12,8 @@
 #             and no other errors may be reported.
 #   examples  examples/*.c must match clang, and the original examples must
 #             exit with their known status codes.
+#   cli       command-line behaviour: -o, -S, default output names,
+#             --emit-tokens, --emit-ast, --target, bad arguments.
 #
 # CCOMPILER selects the compiler binary (default ./ccompiler); CLANG the
 # reference compiler (default clang).
@@ -156,18 +158,52 @@ example_tests() {
     echo "examples: $n programs"
 }
 
+# cli_case NAME COMMAND... : the command must succeed
+cli_case() {
+    local name=$1
+    shift
+    if "$@" >"$WORK/cli.out" 2>&1; then ok; else bad "cli/$name" "command failed: $*" "$WORK/cli.out"; fi
+}
+
+cli_tests() {
+    local cc src dir
+    cc=$(cd "$(dirname "$CCOMPILER")" && pwd)/$(basename "$CCOMPILER")
+    src=$(pwd)/examples/factorial.c
+    dir="$WORK/cli"
+    mkdir -p "$dir"
+    cli_case default-a.out sh -c "cd '$dir' && '$cc' '$src' && ./a.out; test \$? = 120"
+    cli_case dash-o sh -c "'$cc' '$src' -o '$dir/fact' && '$dir/fact'; test \$? = 120"
+    cli_case dash-S-default-name sh -c "cd '$dir' && '$cc' -S '$src' && grep -q 'define i32 @factorial(i32' factorial.ll"
+    cli_case dash-S-stdout sh -c "'$cc' -S '$src' -o - | grep -q '^define i32 @main()'"
+    cli_case ir-compiles sh -c "'$cc' -S '$src' -o '$dir/f.ll' && '$CLANG' -Wno-override-module '$dir/f.ll' -o '$dir/f2' && '$dir/f2'; test \$? = 120"
+    cli_case no-triple-by-default sh -c "! '$cc' -S '$src' -o - | grep -q 'target triple'"
+    cli_case target-flag sh -c "'$cc' -S --target x86_64-unknown-linux-gnu '$src' -o - | grep -q '^target triple = \"x86_64-unknown-linux-gnu\"'"
+    cli_case emit-tokens sh -c "'$cc' --emit-tokens '$src' | grep -q 'KEYWORD int'"
+    cli_case emit-ast sh -c "'$cc' --emit-ast '$src' | grep -q \"Function 'factorial' <int (int)>\""
+    cli_case optimise sh -c "'$cc' -O2 '$src' -o '$dir/fo' && '$dir/fo'; test \$? = 120"
+    cli_case help sh -c "'$cc' --help | grep -q '^usage: ccompiler'"
+    cli_case missing-file sh -c "'$cc' '$dir/nope.c' 2>&1 | grep -q \"cannot read\"; test \$? = 0"
+    cli_case missing-file-status sh -c "'$cc' '$dir/nope.c' 2>/dev/null; test \$? = 1"
+    cli_case unknown-option sh -c "'$cc' --bogus '$src' 2>/dev/null; test \$? = 2"
+    cli_case no-input sh -c "'$cc' 2>/dev/null; test \$? = 2"
+    cli_case errors-no-output sh -c "printf 'int main(void) { return x; }\n' >'$dir/bad.c'; '$cc' '$dir/bad.c' -o '$dir/bad' 2>/dev/null; test \$? = 1 && test ! -e '$dir/bad'"
+    echo "cli tests: 16 cases"
+}
+
 what=${1:-all}
 case $what in
 run) run_tests ;;
 errors) error_tests ;;
 examples) example_tests ;;
+cli) cli_tests ;;
 all)
     run_tests
     error_tests
     example_tests
+    cli_tests
     ;;
 *)
-    echo "usage: $0 [run|errors|examples|all]" >&2
+    echo "usage: $0 [run|errors|examples|cli|all]" >&2
     exit 2
     ;;
 esac
