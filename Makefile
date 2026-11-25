@@ -55,7 +55,9 @@ test-examples: $(SAN)
 	@CCOMPILER=$(SAN) tests/run_tests.sh examples
 
 showcase: $(TARGET)
-	./$(TARGET) examples/nqueens.c -o $(BUILD)/nqueens && ./$(BUILD)/nqueens
+	@mkdir -p $(BUILD)
+	./$(TARGET) examples/nqueens.c -o $(BUILD)/nqueens && ./$(BUILD)/nqueens | tail -12
+	./$(TARGET) examples/brainfuck.c -o $(BUILD)/brainfuck && ./$(BUILD)/brainfuck | head -3
 
 clean:
 	rm -rf $(BUILD) $(TARGET) *.ll a.out
