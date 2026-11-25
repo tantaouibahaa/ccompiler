@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    name: make check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain versions
+        run: |
+          cc --version
+          clang --version
+
+      - name: Build (warnings are errors)
+        run: make CFLAGS="-O2 -g -Werror"
+
+      - name: Tests under ASan + UBSan
+        run: make check
