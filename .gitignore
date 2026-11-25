@@ -45,3 +45,5 @@ ccompiler
 .Trashes
 ehthumbs.db
 Thumbs.db 
+# Build and test outputs
+build/
