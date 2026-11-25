@@ -491,7 +491,7 @@ static Node *check_expr(Node *n) {
         return n;
     }
     case ND_COMMA:
-        n->lhs = check_expr(n->lhs);
+        n->lhs = checked_rvalue(n->lhs);
         n->rhs = checked_rvalue(n->rhs);
         n->ty = n->rhs->ty;
         return n;
@@ -790,7 +790,7 @@ static void check_stmt(Node *n) {
         enter_scope();
         if (n->init) check_stmt(n->init);
         if (n->cond) n->cond = check_scalar_cond(n->cond);
-        if (n->inc) n->inc = check_expr(n->inc);
+        if (n->inc) n->inc = checked_rvalue(n->inc);
         check_stmt(n->body);
         leave_scope();
         return;
