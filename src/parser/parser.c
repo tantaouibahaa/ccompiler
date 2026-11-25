@@ -523,7 +523,7 @@ int const_eval(Node *n, long long *out) {
         }
         if (n->decl_ty->kind == TY_CHAR) *out = (signed char)a;
         else if (n->decl_ty->kind == TY_INT) *out = (int)a;
-        else if (n->decl_ty->kind == TY_LONG) *out = a;
+        else if (n->decl_ty->kind == TY_LONG || n->decl_ty->kind == TY_PTR) *out = a;
         else return 0;
         return 1;
     case ND_NEG:
