@@ -163,6 +163,33 @@ static void define_macro(Lexer *L, char *name, Token *toks, int ntoks) {
     m->ntoks = ntoks;
 }
 
+/* Pushes the expansion of m, rescanning it for further macros. 'active'
+ * lists the macros being expanded, which are not expanded again. */
+typedef struct Active {
+    const Macro *m;
+    const struct Active *next;
+} Active;
+
+static void expand_macro(Lexer *L, const Macro *m, SrcLoc loc, const Active *active) {
+    Active self = {m, active};
+    for (int i = 0; i < m->ntoks; i++) {
+        const Token *src = &m->toks[i];
+        if (src->kind == TK_IDENT) {
+            const Macro *inner = find_macro(L, src->text);
+            int busy = 0;
+            for (const Active *a = &self; a; a = a->next)
+                if (inner == a->m) busy = 1;
+            if (inner && !busy) {
+                expand_macro(L, inner, loc, &self);
+                continue;
+            }
+        }
+        Token *t = push_token(L, TK_EOF, "", "", loc);
+        *t = *src;
+        t->loc = loc;
+    }
+}
+
 static int is_ident_start(int c) { return isalpha(c) || c == '_'; }
 static int is_ident_char(int c) { return isalnum(c) || c == '_'; }
 
@@ -501,13 +528,9 @@ static void lex(Lexer *L, Cursor *c) {
         if (is_ident_start(uc)) {
             while (is_ident_char((unsigned char)*c->p)) c->p++;
             char *word = xstrndup(start, (size_t)(c->p - start));
-            Macro *m = find_macro(L, word);
-            if (m && !(defining && strcmp(defining, word) == 0)) {
-                for (int i = 0; i < m->ntoks; i++) {
-                    Token *t = push_token(L, TK_EOF, "", "", loc);
-                    *t = m->toks[i];
-                    t->loc = loc;
-                }
+            Macro *m = defining ? NULL : find_macro(L, word); /* bodies expand lazily */
+            if (m) {
+                expand_macro(L, m, loc, NULL);
                 continue;
             }
             push_token(L, is_keyword(word) ? TK_KEYWORD : TK_IDENT, start, c->p, loc);
