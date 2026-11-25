@@ -154,6 +154,7 @@ int main(int argc, char **argv) {
         status = error_count() ? 1 : 0;
         goto done;
     }
+    if (error_count()) goto done; /* lexical errors: don't parse garbage */
 
     Program *prog = parse_program(toks);
     if (error_count()) goto done;

@@ -802,7 +802,10 @@ static void sync_toplevel(void) {
             depth++;
         } else if (is("}")) {
             advance();
-            if (depth <= 1) return;
+            if (depth <= 1) {
+                accept(";"); /* e.g. after 'struct s { ... };' */
+                return;
+            }
             depth--;
             continue;
         } else if (is(";") && depth == 0) {

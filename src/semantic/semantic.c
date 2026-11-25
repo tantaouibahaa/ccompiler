@@ -57,6 +57,14 @@ static Node *make_cast(Node *n, Type *ty) {
     return c;
 }
 
+/* Marks an expression whose error has been reported; later checks that
+ * involve it stay silent to avoid cascades. */
+static Node *poison(Node *n) {
+    n->poisoned = 1;
+    n->ty = ty_int;
+    return n;
+}
+
 static Node *make_num(long long v, Type *ty, SrcLoc loc) {
     Node *n = new_node(ND_NUM, loc);
     n->ival = v;
@@ -99,6 +107,11 @@ static int pointee_compatible(Type *a, Type *b) {
 /* Converts an rvalue to 'to' as if by assignment; ctx is e.g. "assigning to". */
 static Node *assign_convert(Node *e, Type *to, const char *ctx) {
     Type *from = e->ty;
+    if (e->poisoned) {
+        Node *c = make_cast(e, to);
+        c->poisoned = 1;
+        return c;
+    }
     if (from->kind == TY_VOID) {
         error_at(e->loc, "%s '%s' from incompatible type 'void'", ctx, type_name(to));
         return make_cast(make_num(0, ty_int, e->loc), to);
@@ -126,7 +139,7 @@ static Node *assign_convert(Node *e, Type *to, const char *ctx) {
 
 static Node *check_scalar_cond(Node *n) {
     Node *e = checked_rvalue(n);
-    if (!is_scalar(e->ty)) {
+    if (!e->poisoned && !is_scalar(e->ty)) {
         error_at(e->loc, "expression of type '%s' used where a scalar is required", type_name(e->ty));
         e->ty = ty_int;
     }
@@ -135,6 +148,7 @@ static Node *check_scalar_cond(Node *n) {
 
 static void invalid_operands(Node *n, Type *a, Type *b) {
     error_at(n->loc, "invalid operands to binary expression ('%s' and '%s')", type_name(a), type_name(b));
+    poison(n);
 }
 
 /* ------------------------------------------------------------------ */
@@ -142,6 +156,7 @@ static void invalid_operands(Node *n, Type *a, Type *b) {
 /* ------------------------------------------------------------------ */
 
 static void require_modifiable(Node *e, const char *what) {
+    if (e->poisoned) return;
     if (!is_lvalue(e)) {
         error_at(e->loc, "expression is not assignable (%s requires an lvalue)", what);
     } else if (e->ty->kind == TY_ARRAY) {
@@ -155,11 +170,11 @@ static Node *check_call(Node *n) {
     n->ty = ty_int;
     if (!fn) {
         error_at(n->loc, "call to undeclared function '%s'", n->name);
-        return n;
+        return poison(n);
     }
     if (!fn->is_function) {
         error_at(n->loc, "called object '%s' is not a function (type '%s')", n->name, type_name(fn->ty));
-        return n;
+        return poison(n);
     }
     fn->is_used = 1;
     n->var = fn;
@@ -211,6 +226,7 @@ static Node *check_binary(Node *n) {
     n->lhs = l;
     n->rhs = r;
     n->ty = ty_int;
+    if (l->poisoned || r->poisoned) return poison(n);
 
     switch (n->kind) {
     case ND_ADD:
@@ -296,8 +312,7 @@ static Node *check_expr(Node *n) {
         Obj *o = lookup(n->name);
         if (!o) {
             error_at(n->loc, "use of undeclared identifier '%s'", n->name);
-            n->ty = ty_int;
-            return n;
+            return poison(n);
         }
         o->is_used = 1;
         n->var = o;
@@ -310,10 +325,11 @@ static Node *check_expr(Node *n) {
     case ND_BITNOT: {
         Node *e = checked_rvalue(n->lhs);
         n->ty = ty_int;
+        n->lhs = e;
+        if (e->poisoned) return poison(n);
         if (!is_integer(e->ty)) {
             error_at(n->loc, "invalid argument type '%s' to unary expression", type_name(e->ty));
-            n->lhs = e;
-            return n;
+            return poison(n);
         }
         n->ty = promote(e->ty);
         n->lhs = make_cast(e, n->ty);
@@ -340,15 +356,14 @@ static Node *check_expr(Node *n) {
     case ND_DEREF: {
         Node *e = checked_rvalue(n->lhs);
         n->lhs = e;
+        if (e->poisoned) return poison(n);
         if (!is_pointer(e->ty)) {
             error_at(n->loc, "indirection requires pointer operand ('%s' invalid)", type_name(e->ty));
-            n->ty = ty_int;
-            return n;
+            return poison(n);
         }
         if (e->ty->base->kind == TY_VOID) {
             error_at(n->loc, "dereferencing a 'void *' pointer");
-            n->ty = ty_int;
-            return n;
+            return poison(n);
         }
         n->ty = e->ty->base;
         return n;
@@ -363,15 +378,15 @@ static Node *check_expr(Node *n) {
         }
         Node *d = new_node(ND_DEREF, n->loc);
         d->ty = ty_int;
+        d->lhs = a;
+        if (a->poisoned || i->poisoned) return poison(d);
         if (!is_pointer(a->ty)) {
             error_at(n->loc, "subscripted value is not an array or pointer (type '%s')", type_name(a->ty));
-            d->lhs = a;
-            return d;
+            return poison(d);
         }
         if (!is_integer(i->ty)) {
             error_at(i->loc, "array subscript is not an integer");
-            d->lhs = a;
-            return d;
+            return poison(d);
         }
         d->lhs = ptr_arith(ND_PTR_ADD, a, i, n->loc);
         d->ty = a->ty->base;
@@ -387,6 +402,7 @@ static Node *check_expr(Node *n) {
         n->ty = e->ty;
         const char *what = (n->kind == ND_PREINC || n->kind == ND_POSTINC) ? "increment" : "decrement";
         require_modifiable(e, what);
+        if (e->poisoned) return poison(n);
         if (!is_scalar(e->ty)) {
             error_at(n->loc, "cannot %s value of type '%s'", what, type_name(e->ty));
             n->ty = ty_int;
@@ -426,6 +442,7 @@ static Node *check_expr(Node *n) {
         n->rhs = r;
         n->ty = l->ty;
         require_modifiable(l, "compound assignment");
+        if (l->poisoned || r->poisoned) return poison(n);
         if (is_pointer(l->ty) && is_integer(r->ty) && (n->op == ND_ADD || n->op == ND_SUB)) {
             if (l->ty->base->kind == TY_VOID) error_at(n->loc, "arithmetic on a pointer to void");
             n->rhs = make_cast(r, ty_long);

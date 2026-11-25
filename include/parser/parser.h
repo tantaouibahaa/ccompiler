@@ -121,6 +121,7 @@ struct Node {
     SrcLoc *param_locs;
 
     Obj *var;          /* resolved symbol */
+    int poisoned;      /* an error was already reported for this expression */
 };
 
 typedef struct {
