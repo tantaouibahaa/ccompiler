@@ -1,237 +1,144 @@
 #ifndef PARSER_H
 #define PARSER_H
 
+#include "../common/common.h"
+#include "../semantic/types.h"
 #include "../tokenizer/tokenizer.h"
-#include <stdlib.h>
 
-/**
- * Types of AST nodes in our syntax tree
- */
 typedef enum {
-    NODE_PROGRAM,         // Root of the program
-    NODE_FUNCTION_DECL,   // Function declaration
-    NODE_VARIABLE_DECL,   // Variable declaration
-    NODE_COMPOUND_STMT,   // Compound statement (block)
-    NODE_EXPRESSION_STMT, // Expression statement
-    NODE_IF_STMT,         // If statement
-    NODE_WHILE_STMT,      // While statement
-    NODE_FOR_STMT,        // For statement
-    NODE_RETURN_STMT,     // Return statement
-    NODE_BINARY_EXPR,     // Binary expression (a + b)
-    NODE_UNARY_EXPR,      // Unary expression (!a, -b)
-    NODE_CALL_EXPR,       // Function call expression
-    NODE_IDENTIFIER,      // Identifier reference
-    NODE_NUMBER_LITERAL,  // Number literal
-    NODE_STRING_LITERAL,  // String literal
-    NODE_ASSIGNMENT_EXPR  // Assignment expression
-} ASTNodeType;
+    /* ---- expressions ---- */
+    ND_NUM,        /* integer / character constant: ival */
+    ND_STR,        /* string literal: str, str_len */
+    ND_VAR,        /* identifier: name (-> var after analysis) */
+    ND_CALL,       /* name(items...) */
+    ND_NEG,        /* -lhs */
+    ND_NOT,        /* !lhs */
+    ND_BITNOT,     /* ~lhs */
+    ND_ADDR,       /* &lhs (also inserted for array-to-pointer decay) */
+    ND_DEREF,      /* *lhs */
+    ND_INDEX,      /* lhs[rhs] (lowered to *(lhs + rhs) by semantic analysis) */
+    ND_PREINC,
+    ND_PREDEC,
+    ND_POSTINC,
+    ND_POSTDEC,
+    ND_ADD,
+    ND_SUB,
+    ND_MUL,
+    ND_DIV,
+    ND_MOD,
+    ND_SHL,
+    ND_SHR,
+    ND_BITAND,
+    ND_BITOR,
+    ND_BITXOR,
+    ND_EQ,
+    ND_NE,
+    ND_LT,
+    ND_LE,
+    ND_GT,
+    ND_GE,
+    ND_LOGAND,
+    ND_LOGOR,
+    ND_ASSIGN,     /* lhs = rhs */
+    ND_ASSIGN_OP,  /* lhs op= rhs (op holds the operator kind) */
+    ND_COND,       /* cond ? then : els */
+    ND_COMMA,      /* lhs, rhs */
+    ND_CAST,       /* (decl_ty) lhs; also inserted for implicit conversions */
+    ND_SIZEOF_TYPE,/* sizeof(decl_ty) */
+    ND_SIZEOF_EXPR,/* sizeof lhs */
+    ND_PTR_ADD,    /* pointer lhs + integer rhs (from semantic analysis) */
+    ND_PTR_SUB,    /* pointer lhs - integer rhs */
+    ND_PTR_DIFF,   /* pointer lhs - pointer rhs */
+    ND_INIT_LIST,  /* { items... } */
+    /* ---- statements ---- */
+    ND_BLOCK,      /* { items... } */
+    ND_DECL_GROUP, /* int a = 1, b; -> items are ND_DECL */
+    ND_DECL,       /* one declarator: name, decl_ty, init, storage */
+    ND_EXPR_STMT,
+    ND_IF,
+    ND_WHILE,
+    ND_DO,
+    ND_FOR,        /* init (stmt), cond, inc, body */
+    ND_RETURN,
+    ND_BREAK,
+    ND_CONTINUE,
+    ND_NULL_STMT,
+    /* ---- top level ---- */
+    ND_FUNC        /* function definition (body != NULL) or prototype */
+} NodeKind;
 
-/**
- * Base structure for AST nodes
- */
-typedef struct ASTNode {
-    ASTNodeType type;  // Type of the node
-    struct ASTNode *parent;  // Parent node
-} ASTNode;
+enum { ST_NONE, ST_STATIC, ST_EXTERN };
 
-/**
- * Program node (root of the AST)
- */
+typedef struct Node Node;
+typedef struct Obj Obj;
+
+/* A named entity: variable, parameter or function. Created by semantic analysis. */
+struct Obj {
+    char *name;
+    Type *ty;
+    SrcLoc loc;
+    int is_global;     /* global or static-local storage */
+    int is_function;
+    int is_defined;    /* function has a body / global has a definition */
+    int is_static;     /* internal linkage */
+    int is_used;
+    char *ir_name;     /* "@name", "%name.3", ... */
+    Node *init;        /* globals: checked initializer */
+    /* functions */
+    Obj **params;
+    int nparams;
+    PtrVec locals;     /* every local (incl. params) needing an alloca */
+    Node *body;
+};
+
+struct Node {
+    NodeKind kind;
+    SrcLoc loc;
+    Type *ty;          /* expression type, filled by semantic analysis */
+
+    Node *lhs;
+    Node *rhs;
+    Node *cond;
+    Node *then;
+    Node *els;
+    Node *init;        /* for-init statement / declaration initializer */
+    Node *inc;
+    Node *body;
+
+    NodeKind op;       /* ND_ASSIGN_OP: the arithmetic operator */
+    Type *op_ty;       /* ND_ASSIGN_OP: type the operation is computed in */
+
+    PtrVec items;      /* block statements, call args, init list, decl group */
+
+    char *name;
+    long long ival;
+    char *str;
+    int str_len;
+
+    Type *decl_ty;     /* declared / cast / sizeof type */
+    int storage;       /* ST_* for declarations and functions */
+    char **param_names;
+    SrcLoc *param_locs;
+
+    Obj *var;          /* resolved symbol */
+};
+
 typedef struct {
-    ASTNode base;
-    struct ASTNode **declarations;  // Array of top-level declarations
-    int declaration_count;
-} ProgramNode;
+    PtrVec items;      /* ND_FUNC and ND_DECL nodes in source order */
+    /* filled by semantic analysis */
+    PtrVec globals;    /* Obj*: global variables (incl. static locals) */
+    PtrVec functions;  /* Obj*: all functions */
+} Program;
 
-/**
- * Function declaration node
- */
-typedef struct {
-    ASTNode base;
-    char *name;             // Function name
-    char *return_type;      // Return type
-    struct {
-        char *type;
-        char *name;
-    } *parameters;          // Array of parameter type and name
-    int parameter_count;
-    struct ASTNode *body;   // Function body
-} FunctionDeclNode;
+/* Parses a token array. Syntax errors are reported via error_at(); the
+ * parser recovers and continues, so check error_count() afterwards. */
+Program *parse_program(TokenArray *toks);
 
-/**
- * Variable declaration node
- */
-typedef struct {
-    ASTNode base;
-    char *type;           // Variable type
-    char *name;           // Variable name
-    struct ASTNode *initializer;  // Initial value
-} VariableDeclNode;
+/* Evaluates an integer constant expression. Returns 1 on success. */
+int const_eval(Node *n, long long *out);
 
-/**
- * Compound statement node (block)
- */
-typedef struct {
-    ASTNode base;
-    struct ASTNode **statements;  // Array of statements
-    int statement_count;
-} CompoundStmtNode;
+Node *new_node(NodeKind kind, SrcLoc loc);
+const char *node_kind_name(NodeKind kind);
+void print_ast(Program *prog);
 
-/**
- * Expression statement node
- */
-typedef struct {
-    ASTNode base;
-    struct ASTNode *expression;  // Expression
-} ExprStmtNode;
-
-/**
- * If statement node
- */
-typedef struct {
-    ASTNode base;
-    struct ASTNode *condition;    // Condition expression
-    struct ASTNode *then_branch;  // Then branch
-    struct ASTNode *else_branch;  // Else branch (can be NULL)
-} IfStmtNode;
-
-/**
- * While statement node
- */
-typedef struct {
-    ASTNode base;
-    struct ASTNode *condition;  // Condition expression
-    struct ASTNode *body;       // Loop body
-} WhileStmtNode;
-
-/**
- * For statement node
- */
-typedef struct {
-    ASTNode base;
-    struct ASTNode *initializer;  // Initializer (can be NULL)
-    struct ASTNode *condition;    // Condition (can be NULL)
-    struct ASTNode *increment;    // Increment (can be NULL)
-    struct ASTNode *body;         // Loop body
-} ForStmtNode;
-
-/**
- * Return statement node
- */
-typedef struct {
-    ASTNode base;
-    struct ASTNode *value;  // Return value (can be NULL)
-} ReturnStmtNode;
-
-/**
- * Binary expression node
- */
-typedef struct {
-    ASTNode base;
-    char operator[MAX_TOKEN_LEN];  // Operator token value
-    struct ASTNode *left;         // Left operand
-    struct ASTNode *right;        // Right operand
-} BinaryExprNode;
-
-/**
- * Unary expression node
- */
-typedef struct {
-    ASTNode base;
-    char operator[MAX_TOKEN_LEN];  // Operator token value
-    struct ASTNode *operand;      // Operand
-} UnaryExprNode;
-
-/**
- * Function call expression node
- */
-typedef struct {
-    ASTNode base;
-    char *callee;             // Function name
-    struct ASTNode **arguments;  // Array of arguments
-    int argument_count;
-} CallExprNode;
-
-/**
- * Identifier reference node
- */
-typedef struct {
-    ASTNode base;
-    char name[MAX_TOKEN_LEN];  // Identifier name
-} IdentifierNode;
-
-/**
- * Number literal node
- */
-typedef struct {
-    ASTNode base;
-    char value[MAX_TOKEN_LEN];  // Number as string
-} NumberLiteralNode;
-
-/**
- * String literal node
- */
-typedef struct {
-    ASTNode base;
-    char value[MAX_TOKEN_LEN];  // String value
-} StringLiteralNode;
-
-/**
- * Assignment expression node
- */
-typedef struct {
-    ASTNode base;
-    struct ASTNode *target;  // Target to assign to
-    struct ASTNode *value;   // Value to assign
-} AssignmentExprNode;
-
-/**
- * Parser state structure
- */
-typedef struct {
-    FILE *file;             // Input file
-    Token current_token;    // Current token
-    Token previous_token;   // Previous token
-    int has_error;          // Error flag
-    char error_message[256];  // Error message
-} Parser;
-
-/**
- * Initialize the parser with an input file
- * 
- * @param filename The name of the file to parse
- * @return Parser state or NULL on error
- */
-Parser* init_parser(const char *filename);
-
-/**
- * Free all resources used by the parser
- * 
- * @param parser The parser to free
- */
-void free_parser(Parser *parser);
-
-/**
- * Parse a C program and build an AST
- * 
- * @param parser The parser state
- * @return Root node of the AST or NULL on error
- */
-ASTNode* parse_program(Parser *parser);
-
-/**
- * Free an AST node and all its children
- * 
- * @param node The node to free
- */
-void free_ast_node(ASTNode *node);
-
-/**
- * Print the AST for debugging purposes
- * 
- * @param node The root node of the AST
- * @param indent Indentation level
- */
-void print_ast(ASTNode *node, int indent);
-
-#endif /* PARSER_H */ 
+#endif

@@ -1,551 +1,844 @@
 #include "../../include/semantic/semantic.h"
-#include <stdio.h>
-#include <stdlib.h>
+
 #include <string.h>
 
-// Forward declarations
-static int analyze_node(SemanticAnalyzer *analyzer, ASTNode *node);
-static void set_error(SemanticAnalyzer *analyzer, const char *message);
+typedef struct Scope {
+    struct Scope *parent;
+    PtrVec objs;
+} Scope;
 
-SemanticAnalyzer* init_semantic_analyzer(void) {
-    SemanticAnalyzer *analyzer = (SemanticAnalyzer*)malloc(sizeof(SemanticAnalyzer));
-    if (!analyzer) return NULL;
+static Scope *scope;
+static Scope *global_scope;
+static Program *program;
+static Obj *cur_fn;
+static int local_counter;
+static int static_counter;
 
-    // Initialize the global scope
-    analyzer->global_scope = (Scope*)malloc(sizeof(Scope));
-    if (!analyzer->global_scope) {
-        free(analyzer);
-        return NULL;
-    }
+/* ------------------------------------------------------------------ */
+/* Scopes                                                              */
+/* ------------------------------------------------------------------ */
 
-    analyzer->global_scope->symbols = NULL;
-    analyzer->global_scope->parent = NULL;
-    analyzer->global_scope->children = NULL;
-    analyzer->global_scope->child_count = 0;
-
-    // Start with the global scope
-    analyzer->current_scope = analyzer->global_scope;
-    analyzer->has_error = 0;
-    memset(analyzer->error_message, 0, sizeof(analyzer->error_message));
-    
-    analyzer->struct_types = NULL;
-    analyzer->struct_type_count = 0;
-
-    return analyzer;
+static void enter_scope(void) {
+    Scope *s = xalloc(sizeof(Scope));
+    s->parent = scope;
+    scope = s;
 }
 
-void free_semantic_analyzer(SemanticAnalyzer *analyzer) {
-    if (!analyzer) return;
+static void leave_scope(void) { scope = scope->parent; }
 
-    // Free the global scope and all its children
-    // (This would require a separate function to recursively free scopes)
-    
-    free(analyzer->struct_types);
-    free(analyzer);
-}
-
-int analyze_ast(SemanticAnalyzer *analyzer, ASTNode *ast) {
-    if (!analyzer || !ast) return 0;
-
-    // Reset the analyzer to the global scope
-    analyzer->current_scope = analyzer->global_scope;
-    analyzer->has_error = 0;
-
-    // Analyze the root node (which should be a program node)
-    return analyze_node(analyzer, ast);
-}
-
-TypeInfo* create_basic_type(DataType type) {
-    TypeInfo *info = (TypeInfo*)calloc(1, sizeof(TypeInfo));
-    if (!info) return NULL;
-    
-    info->type = type;
-    switch (type) {
-        case TYPE_VOID: strcpy(info->name, "void"); break;
-        case TYPE_INT: strcpy(info->name, "int"); break;
-        case TYPE_CHAR: strcpy(info->name, "char"); break;
-        default: strcpy(info->name, "unknown");
-    }
-    
-    return info;
-}
-
-TypeInfo* create_pointer_type(TypeInfo *base) {
-    TypeInfo *info = (TypeInfo*)calloc(1, sizeof(TypeInfo));
-    if (!info) return NULL;
-    
-    info->type = TYPE_POINTER;
-    info->base_type = base;
-    snprintf(info->name, MAX_TYPE_NAME, "%s*", base->name);
-    
-    return info;
-}
-
-TypeInfo* create_array_type(TypeInfo *base, int size) {
-    TypeInfo *info = (TypeInfo*)calloc(1, sizeof(TypeInfo));
-    if (!info) return NULL;
-    
-    info->type = TYPE_ARRAY;
-    info->base_type = base;
-    info->array_size = size;
-    snprintf(info->name, MAX_TYPE_NAME, "%s[%d]", base->name, size);
-    
-    return info;
-}
-
-TypeInfo* create_struct_type(const char *name) {
-    TypeInfo *info = (TypeInfo*)calloc(1, sizeof(TypeInfo));
-    if (!info) return NULL;
-    
-    info->type = TYPE_STRUCT;
-    snprintf(info->name, MAX_TYPE_NAME, "struct %s", name);
-    info->field_count = 0;
-    
-    return info;
-}
-
-TypeInfo* find_struct_type(SemanticAnalyzer *analyzer, const char *name) {
-    for (int i = 0; i < analyzer->struct_type_count; i++) {
-        if (strcmp(analyzer->struct_types[i].name + 7, name) == 0) {
-            return &analyzer->struct_types[i];
-        }
+static Obj *find_in(Scope *s, const char *name) {
+    for (int i = s->objs.len - 1; i >= 0; i--) {
+        Obj *o = s->objs.items[i];
+        if (strcmp(o->name, name) == 0) return o;
     }
     return NULL;
 }
 
-int add_struct_field(TypeInfo *struct_type, const char *name, TypeInfo *type) {
-    if (struct_type->type != TYPE_STRUCT || struct_type->field_count >= MAX_STRUCT_FIELDS) {
-        return 0;
+static Obj *lookup(const char *name) {
+    for (Scope *s = scope; s; s = s->parent) {
+        Obj *o = find_in(s, name);
+        if (o) return o;
     }
-    
-    for (int i = 0; i < struct_type->field_count; i++) {
-        if (strcmp(struct_type->fields[i].name, name) == 0) {
-            return 0; // Field already exists
-        }
-    }
-    
-    strcpy(struct_type->fields[struct_type->field_count].name, name);
-    struct_type->fields[struct_type->field_count].type = type;
-    struct_type->field_count++;
-    
-    return 1;
-}
-
-static TypeInfo* get_type_from_string(SemanticAnalyzer *analyzer, const char *type_str) {
-    if (strcmp(type_str, "int") == 0) {
-        return create_basic_type(TYPE_INT);
-    } else if (strcmp(type_str, "char") == 0) {
-        return create_basic_type(TYPE_CHAR);
-    } else if (strcmp(type_str, "void") == 0) {
-        return create_basic_type(TYPE_VOID);
-    } else if (strncmp(type_str, "struct ", 7) == 0) {
-        return find_struct_type(analyzer, type_str + 7);
-    }
-    
     return NULL;
 }
 
-static int analyze_node(SemanticAnalyzer *analyzer, ASTNode *node) {
-    if (!node) return 1;
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
 
-    switch (node->type) {
-        case NODE_PROGRAM: {
-            ProgramNode *program = (ProgramNode*)node;
-            for (int i = 0; i < program->declaration_count; i++) {
-                if (!analyze_node(analyzer, program->declarations[i])) {
-                    return 0;
-                }
-            }
-            return 1;
-        }
+static Node *check_expr(Node *n);
 
-        case NODE_FUNCTION_DECL: {
-            FunctionDeclNode *func = (FunctionDeclNode*)node;
-            
-            TypeInfo *return_type = get_type_from_string(analyzer, func->return_type);
-            if (!return_type) {
-                set_error(analyzer, "Unknown return type");
-                return 0;
-            }
-            
-            TypeInfo **param_types = NULL;
-            if (func->parameter_count > 0) {
-                param_types = (TypeInfo**)malloc(func->parameter_count * sizeof(TypeInfo*));
-                for (int i = 0; i < func->parameter_count; i++) {
-                    param_types[i] = get_type_from_string(analyzer, func->parameters[i].type);
-                    if (!param_types[i]) {
-                        set_error(analyzer, "Unknown parameter type");
-                        free(param_types);
-                        return 0;
-                    }
-                }
-            }
-            
-            if (!declare_function(analyzer, func->name, return_type, param_types, func->parameter_count)) {
-                set_error(analyzer, "Function redeclaration");
-                free(param_types);
-                return 0;
-            }
-            
-            if (func->body) {
-                enter_scope(analyzer);
-                
-                for (int i = 0; i < func->parameter_count; i++) {
-                    if (!declare_symbol(analyzer, func->parameters[i].name, param_types[i], 
-                                      SYMBOL_PARAMETER, 1)) {
-                        free(param_types);
-                        return 0;
-                    }
-                }
-                
-                int result = analyze_node(analyzer, func->body);
-                exit_scope(analyzer);
-                free(param_types);
-                return result;
-            }
-            
-            free(param_types);
-            return 1;
-        }
+static Node *make_cast(Node *n, Type *ty) {
+    if (n->ty == ty) return n;
+    Node *c = new_node(ND_CAST, n->loc);
+    c->lhs = n;
+    c->decl_ty = ty;
+    c->ty = ty;
+    return c;
+}
 
-        case NODE_VARIABLE_DECL: {
-            VariableDeclNode *var = (VariableDeclNode*)node;
-            
-            TypeInfo *type = get_type_from_string(analyzer, var->type);
-            if (!type) {
-                set_error(analyzer, "Unknown variable type");
-                return 0;
-            }
-            
-            // Variables without initializers are considered initialized for our compiler
-            // This allows declarations like "int x;" to work without errors
-            int is_initialized = 1;
-            
-            if (var->initializer && !analyze_node(analyzer, var->initializer)) {
-                return 0;
-            }
-            
-            return declare_symbol(analyzer, var->name, type, SYMBOL_VARIABLE, is_initialized);
-        }
+static Node *make_num(long long v, Type *ty, SrcLoc loc) {
+    Node *n = new_node(ND_NUM, loc);
+    n->ival = v;
+    n->ty = ty;
+    return n;
+}
 
-        case NODE_COMPOUND_STMT: {
-            CompoundStmtNode *compound = (CompoundStmtNode*)node;
-            
-            // Enter a new scope for the compound statement
-            enter_scope(analyzer);
-            
-            // Analyze all statements in the compound statement
-            for (int i = 0; i < compound->statement_count; i++) {
-                if (!analyze_node(analyzer, compound->statements[i])) {
-                    exit_scope(analyzer); // Clean up before returning
-                    return 0; // Error in a child statement
-                }
-            }
-            
-            // Exit the compound statement scope
-            exit_scope(analyzer);
-            
-            return 1;
-        }
+/* Array-to-pointer decay; functions may not be used as values. */
+static Node *rvalue(Node *n) {
+    if (n->ty->kind == TY_ARRAY) {
+        Node *a = new_node(ND_ADDR, n->loc);
+        a->lhs = n;
+        a->ty = pointer_to(n->ty->base);
+        return a;
+    }
+    if (n->ty->kind == TY_FUNC) {
+        error_at(n->loc, "function '%s' used as a value (function pointers are not supported)",
+                 n->name ? n->name : "?");
+        n->ty = ty_int;
+    }
+    return n;
+}
 
-        case NODE_IDENTIFIER: {
-            IdentifierNode *identifier = (IdentifierNode*)node;
-            
-            // Look up the identifier in the symbol table
-            SymbolEntry *entry = lookup_symbol(analyzer, identifier->name);
-            if (!entry) {
-                // For debugging, print the name of the undeclared identifier
-                char error_message[100];
-                snprintf(error_message, sizeof(error_message), 
-                        "Undeclared identifier: %s", identifier->name);
-                set_error(analyzer, error_message);
-                return 0;
-            }
-            
-            // Check if the variable is initialized (commented out for now to simplify)
-            // if (entry->symbol_type == SYMBOL_VARIABLE && !entry->is_initialized) {
-            //     set_error(analyzer, "Using uninitialized variable");
-            //     return 0;
-            // }
-            
-            return 1;
-        }
+static Node *checked_rvalue(Node *n) { return rvalue(check_expr(n)); }
 
-        case NODE_IF_STMT: {
-            IfStmtNode *if_stmt = (IfStmtNode*)node;
-            
-            if (!analyze_node(analyzer, if_stmt->condition)) {
-                return 0;
-            }
-            
-            if (!analyze_node(analyzer, if_stmt->then_branch)) {
-                return 0;
-            }
-            
-            if (if_stmt->else_branch && !analyze_node(analyzer, if_stmt->else_branch)) {
-                return 0;
-            }
-            
-            return 1;
-        }
-        
-        case NODE_WHILE_STMT: {
-            WhileStmtNode *while_stmt = (WhileStmtNode*)node;
-            
-            if (!analyze_node(analyzer, while_stmt->condition)) {
-                return 0;
-            }
-            
-            return analyze_node(analyzer, while_stmt->body);
-        }
-        
-        case NODE_FOR_STMT: {
-            ForStmtNode *for_stmt = (ForStmtNode*)node;
-            
-            enter_scope(analyzer);
-            
-            if (for_stmt->initializer && !analyze_node(analyzer, for_stmt->initializer)) {
-                exit_scope(analyzer);
-                return 0;
-            }
-            
-            if (for_stmt->condition && !analyze_node(analyzer, for_stmt->condition)) {
-                exit_scope(analyzer);
-                return 0;
-            }
-            
-            if (for_stmt->increment && !analyze_node(analyzer, for_stmt->increment)) {
-                exit_scope(analyzer);
-                return 0;
-            }
-            
-            int result = analyze_node(analyzer, for_stmt->body);
-            exit_scope(analyzer);
-            return result;
-        }
-        
-        case NODE_RETURN_STMT: {
-            ReturnStmtNode *return_stmt = (ReturnStmtNode*)node;
-            
-            if (return_stmt->value && !analyze_node(analyzer, return_stmt->value)) {
-                return 0;
-            }
-            
-            return 1;
-        }
+static int is_lvalue(Node *n) {
+    if (n->kind == ND_VAR) return n->var && !n->var->is_function;
+    return n->kind == ND_DEREF;
+}
 
-        case NODE_BINARY_EXPR: {
-            BinaryExprNode *binary = (BinaryExprNode*)node;
-            
-            if (!analyze_node(analyzer, binary->left) || 
-                !analyze_node(analyzer, binary->right)) {
-                return 0;
-            }
-            
-            return 1;
-        }
-        
-        case NODE_UNARY_EXPR: {
-            UnaryExprNode *unary = (UnaryExprNode*)node;
-            
-            return analyze_node(analyzer, unary->operand);
-        }
-        
-        case NODE_CALL_EXPR: {
-            CallExprNode *call = (CallExprNode*)node;
-            
-            SymbolEntry *entry = lookup_symbol(analyzer, call->callee);
-            if (!entry) {
-                set_error(analyzer, "Undeclared function");
-                return 0;
-            }
-            
-            if (entry->symbol_type != SYMBOL_FUNCTION) {
-                set_error(analyzer, "Called object is not a function");
-                return 0;
-            }
-            
-            if (entry->parameter_count != call->argument_count) {
-                set_error(analyzer, "Wrong number of arguments");
-                return 0;
-            }
-            
-            for (int i = 0; i < call->argument_count; i++) {
-                if (!analyze_node(analyzer, call->arguments[i])) {
-                    return 0;
-                }
-            }
-            
-            return 1;
-        }
-        
-        case NODE_ASSIGNMENT_EXPR: {
-            AssignmentExprNode *assign = (AssignmentExprNode*)node;
-            
-            if (!analyze_node(analyzer, assign->target) || 
-                !analyze_node(analyzer, assign->value)) {
-                return 0;
-            }
-            
-            if (assign->target->type == NODE_IDENTIFIER) {
-                IdentifierNode *id = (IdentifierNode*)assign->target;
-                SymbolEntry *entry = lookup_symbol(analyzer, id->name);
-                if (entry) {
-                    entry->is_initialized = 1;
-                }
-            }
-            
-            return 1;
-        }
-        
-        case NODE_EXPRESSION_STMT: {
-            ExprStmtNode *expr = (ExprStmtNode*)node;
-            
-            if (expr->expression) {
-                return analyze_node(analyzer, expr->expression);
-            }
-            
-            return 1;
-        }
+static int is_null_const(Node *n) {
+    long long v;
+    return is_integer(n->ty) && const_eval(n, &v) && v == 0;
+}
 
-        // Handle other node types here
-        
-        default:
-            // Unhandled node type (this should be expanded)
-            return 1;
+static int pointee_compatible(Type *a, Type *b) {
+    return a->base->kind == TY_VOID || b->base->kind == TY_VOID || types_compatible(a->base, b->base);
+}
+
+/* Converts an rvalue to 'to' as if by assignment; ctx is e.g. "assigning to". */
+static Node *assign_convert(Node *e, Type *to, const char *ctx) {
+    Type *from = e->ty;
+    if (from->kind == TY_VOID) {
+        error_at(e->loc, "%s '%s' from incompatible type 'void'", ctx, type_name(to));
+        return make_cast(make_num(0, ty_int, e->loc), to);
+    }
+    if (is_integer(to) && is_integer(from)) return make_cast(e, to);
+    if (is_pointer(to) && is_pointer(from)) {
+        if (!pointee_compatible(to, from))
+            error_at(e->loc, "incompatible pointer types %s '%s' from '%s'", ctx, type_name(to), type_name(from));
+        return make_cast(e, to);
+    }
+    if (is_pointer(to) && is_integer(from)) {
+        if (!is_null_const(e))
+            error_at(e->loc, "incompatible integer to pointer conversion %s '%s' from '%s'", ctx, type_name(to),
+                     type_name(from));
+        return make_cast(e, to);
+    }
+    if (is_integer(to) && is_pointer(from)) {
+        error_at(e->loc, "incompatible pointer to integer conversion %s '%s' from '%s'", ctx, type_name(to),
+                 type_name(from));
+        return make_cast(e, to);
+    }
+    error_at(e->loc, "%s '%s' from incompatible type '%s'", ctx, type_name(to), type_name(from));
+    return e;
+}
+
+static Node *check_scalar_cond(Node *n) {
+    Node *e = checked_rvalue(n);
+    if (!is_scalar(e->ty)) {
+        error_at(e->loc, "expression of type '%s' used where a scalar is required", type_name(e->ty));
+        e->ty = ty_int;
+    }
+    return e;
+}
+
+static void invalid_operands(Node *n, Type *a, Type *b) {
+    error_at(n->loc, "invalid operands to binary expression ('%s' and '%s')", type_name(a), type_name(b));
+}
+
+/* ------------------------------------------------------------------ */
+/* Expressions                                                         */
+/* ------------------------------------------------------------------ */
+
+static void require_modifiable(Node *e, const char *what) {
+    if (!is_lvalue(e)) {
+        error_at(e->loc, "expression is not assignable (%s requires an lvalue)", what);
+    } else if (e->ty->kind == TY_ARRAY) {
+        error_at(e->loc, "array type '%s' is not assignable", type_name(e->ty));
     }
 }
 
-void enter_scope(SemanticAnalyzer *analyzer) {
-    if (!analyzer) return;
+static Node *check_call(Node *n) {
+    Obj *fn = lookup(n->name);
+    for (int i = 0; i < n->items.len; i++) n->items.items[i] = checked_rvalue(n->items.items[i]);
+    n->ty = ty_int;
+    if (!fn) {
+        error_at(n->loc, "call to undeclared function '%s'", n->name);
+        return n;
+    }
+    if (!fn->is_function) {
+        error_at(n->loc, "called object '%s' is not a function (type '%s')", n->name, type_name(fn->ty));
+        return n;
+    }
+    fn->is_used = 1;
+    n->var = fn;
+    Type *ft = fn->ty;
+    n->ty = ft->ret;
+    int nargs = n->items.len;
+    if (ft->has_proto) {
+        if (nargs < ft->nparams) {
+            error_at(n->loc, "too few arguments to function call '%s', expected %s%d, have %d", n->name,
+                     ft->variadic ? "at least " : "", ft->nparams, nargs);
+            return n;
+        }
+        if (nargs > ft->nparams && !ft->variadic) {
+            error_at(n->loc, "too many arguments to function call '%s', expected %d, have %d", n->name,
+                     ft->nparams, nargs);
+            return n;
+        }
+    }
+    for (int i = 0; i < nargs; i++) {
+        Node *a = n->items.items[i];
+        if (ft->has_proto && i < ft->nparams) {
+            n->items.items[i] = assign_convert(a, ft->params[i], "passing");
+        } else {
+            /* default argument promotions */
+            if (a->ty->kind == TY_VOID) {
+                error_at(a->loc, "argument may not have 'void' type");
+                continue;
+            }
+            n->items.items[i] = make_cast(a, promote(a->ty));
+        }
+    }
+    return n;
+}
 
-    // Create a new scope
-    Scope *new_scope = (Scope*)malloc(sizeof(Scope));
-    if (!new_scope) {
-        set_error(analyzer, "Out of memory");
+/* Builds pointer +/- integer. */
+static Node *ptr_arith(NodeKind kind, Node *ptr, Node *idx, SrcLoc loc) {
+    if (ptr->ty->base->kind == TY_VOID) error_at(loc, "arithmetic on a pointer to void");
+    Node *n = new_node(kind, loc);
+    n->lhs = ptr;
+    n->rhs = make_cast(idx, ty_long);
+    n->ty = ptr->ty;
+    return n;
+}
+
+static Node *check_binary(Node *n) {
+    Node *l = checked_rvalue(n->lhs);
+    Node *r = checked_rvalue(n->rhs);
+    Type *lt = l->ty, *rt = r->ty;
+    n->lhs = l;
+    n->rhs = r;
+    n->ty = ty_int;
+
+    switch (n->kind) {
+    case ND_ADD:
+        if (is_integer(lt) && is_integer(rt)) break;
+        if (is_pointer(lt) && is_integer(rt)) return ptr_arith(ND_PTR_ADD, l, r, n->loc);
+        if (is_integer(lt) && is_pointer(rt)) return ptr_arith(ND_PTR_ADD, r, l, n->loc);
+        invalid_operands(n, lt, rt);
+        return n;
+    case ND_SUB:
+        if (is_integer(lt) && is_integer(rt)) break;
+        if (is_pointer(lt) && is_integer(rt)) return ptr_arith(ND_PTR_SUB, l, r, n->loc);
+        if (is_pointer(lt) && is_pointer(rt)) {
+            if (!types_compatible(lt->base, rt->base))
+                error_at(n->loc, "'%s' and '%s' are not pointers to compatible types", type_name(lt),
+                         type_name(rt));
+            else if (lt->base->kind == TY_VOID)
+                error_at(n->loc, "arithmetic on a pointer to void");
+            n->kind = ND_PTR_DIFF;
+            n->ty = ty_long;
+            return n;
+        }
+        invalid_operands(n, lt, rt);
+        return n;
+    case ND_MUL: case ND_DIV: case ND_MOD: case ND_BITAND: case ND_BITOR: case ND_BITXOR:
+        if (is_integer(lt) && is_integer(rt)) break;
+        invalid_operands(n, lt, rt);
+        return n;
+    case ND_SHL: case ND_SHR:
+        if (!is_integer(lt) || !is_integer(rt)) {
+            invalid_operands(n, lt, rt);
+            return n;
+        }
+        n->ty = promote(lt);
+        n->lhs = make_cast(l, n->ty);
+        n->rhs = make_cast(r, n->ty);
+        return n;
+    case ND_EQ: case ND_NE: case ND_LT: case ND_LE: case ND_GT: case ND_GE:
+        if (is_integer(lt) && is_integer(rt)) {
+            Type *t = result_type(promote(lt), promote(rt));
+            n->lhs = make_cast(l, t);
+            n->rhs = make_cast(r, t);
+            return n;
+        }
+        if (is_pointer(lt) && is_pointer(rt)) {
+            if (!pointee_compatible(lt, rt))
+                error_at(n->loc, "comparison of distinct pointer types ('%s' and '%s')", type_name(lt),
+                         type_name(rt));
+            return n;
+        }
+        if (is_pointer(lt) && is_null_const(r)) {
+            n->rhs = make_cast(r, lt);
+            return n;
+        }
+        if (is_pointer(rt) && is_null_const(l)) {
+            n->lhs = make_cast(l, rt);
+            return n;
+        }
+        error_at(n->loc, "comparison between pointer and integer ('%s' and '%s')", type_name(lt), type_name(rt));
+        return n;
+    case ND_LOGAND: case ND_LOGOR:
+        if (!is_scalar(lt) || !is_scalar(rt)) invalid_operands(n, lt, rt);
+        return n;
+    default:
+        return n;
+    }
+    /* usual arithmetic conversions */
+    Type *t = result_type(promote(lt), promote(rt));
+    n->lhs = make_cast(l, t);
+    n->rhs = make_cast(r, t);
+    n->ty = t;
+    return n;
+}
+
+static Node *check_expr(Node *n) {
+    switch (n->kind) {
+    case ND_NUM:
+        if (!n->ty) n->ty = ty_int;
+        return n;
+    case ND_STR:
+        n->ty = array_of(ty_char, n->str_len + 1);
+        return n;
+    case ND_VAR: {
+        Obj *o = lookup(n->name);
+        if (!o) {
+            error_at(n->loc, "use of undeclared identifier '%s'", n->name);
+            n->ty = ty_int;
+            return n;
+        }
+        o->is_used = 1;
+        n->var = o;
+        n->ty = o->ty;
+        return n;
+    }
+    case ND_CALL:
+        return check_call(n);
+    case ND_NEG:
+    case ND_BITNOT: {
+        Node *e = checked_rvalue(n->lhs);
+        n->ty = ty_int;
+        if (!is_integer(e->ty)) {
+            error_at(n->loc, "invalid argument type '%s' to unary expression", type_name(e->ty));
+            n->lhs = e;
+            return n;
+        }
+        n->ty = promote(e->ty);
+        n->lhs = make_cast(e, n->ty);
+        return n;
+    }
+    case ND_NOT: {
+        n->lhs = check_scalar_cond(n->lhs);
+        n->ty = ty_int;
+        return n;
+    }
+    case ND_ADDR: {
+        Node *e = check_expr(n->lhs);
+        n->lhs = e;
+        if (e->ty->kind == TY_FUNC) {
+            error_at(n->loc, "taking the address of a function is not supported");
+            n->ty = pointer_to(ty_int);
+            return n;
+        }
+        if (!is_lvalue(e) && e->kind != ND_STR)
+            error_at(n->loc, "cannot take the address of an rvalue of type '%s'", type_name(e->ty));
+        n->ty = pointer_to(e->ty);
+        return n;
+    }
+    case ND_DEREF: {
+        Node *e = checked_rvalue(n->lhs);
+        n->lhs = e;
+        if (!is_pointer(e->ty)) {
+            error_at(n->loc, "indirection requires pointer operand ('%s' invalid)", type_name(e->ty));
+            n->ty = ty_int;
+            return n;
+        }
+        if (e->ty->base->kind == TY_VOID) {
+            error_at(n->loc, "dereferencing a 'void *' pointer");
+            n->ty = ty_int;
+            return n;
+        }
+        n->ty = e->ty->base;
+        return n;
+    }
+    case ND_INDEX: {
+        Node *a = checked_rvalue(n->lhs);
+        Node *i = checked_rvalue(n->rhs);
+        if (is_integer(a->ty) && is_pointer(i->ty)) {
+            Node *tmp = a;
+            a = i;
+            i = tmp;
+        }
+        Node *d = new_node(ND_DEREF, n->loc);
+        d->ty = ty_int;
+        if (!is_pointer(a->ty)) {
+            error_at(n->loc, "subscripted value is not an array or pointer (type '%s')", type_name(a->ty));
+            d->lhs = a;
+            return d;
+        }
+        if (!is_integer(i->ty)) {
+            error_at(i->loc, "array subscript is not an integer");
+            d->lhs = a;
+            return d;
+        }
+        d->lhs = ptr_arith(ND_PTR_ADD, a, i, n->loc);
+        d->ty = a->ty->base;
+        if (d->ty->kind == TY_VOID) {
+            error_at(n->loc, "subscript of a 'void *' pointer");
+            d->ty = ty_int;
+        }
+        return d;
+    }
+    case ND_PREINC: case ND_PREDEC: case ND_POSTINC: case ND_POSTDEC: {
+        Node *e = check_expr(n->lhs);
+        n->lhs = e;
+        n->ty = e->ty;
+        const char *what = (n->kind == ND_PREINC || n->kind == ND_POSTINC) ? "increment" : "decrement";
+        require_modifiable(e, what);
+        if (!is_scalar(e->ty)) {
+            error_at(n->loc, "cannot %s value of type '%s'", what, type_name(e->ty));
+            n->ty = ty_int;
+        } else if (is_pointer(e->ty) && e->ty->base->kind == TY_VOID) {
+            error_at(n->loc, "arithmetic on a pointer to void");
+        }
+        return n;
+    }
+    case ND_ADD: case ND_SUB: case ND_MUL: case ND_DIV: case ND_MOD: case ND_SHL: case ND_SHR:
+    case ND_BITAND: case ND_BITOR: case ND_BITXOR: case ND_EQ: case ND_NE: case ND_LT: case ND_LE:
+    case ND_GT: case ND_GE: case ND_LOGAND: case ND_LOGOR:
+        if (n->kind == ND_LOGAND || n->kind == ND_LOGOR) {
+            n->lhs = check_scalar_cond(n->lhs);
+            n->rhs = check_scalar_cond(n->rhs);
+            n->ty = ty_int;
+            return n;
+        }
+        return check_binary(n);
+    case ND_ASSIGN: {
+        Node *l = check_expr(n->lhs);
+        n->lhs = l;
+        require_modifiable(l, "assignment");
+        n->ty = l->ty;
+        Node *r = checked_rvalue(n->rhs);
+        if (l->ty->kind == TY_ARRAY || l->ty->kind == TY_FUNC) {
+            n->rhs = r;
+            n->ty = ty_int;
+            return n;
+        }
+        n->rhs = assign_convert(r, l->ty, "assigning to");
+        return n;
+    }
+    case ND_ASSIGN_OP: {
+        Node *l = check_expr(n->lhs);
+        Node *r = checked_rvalue(n->rhs);
+        n->lhs = l;
+        n->rhs = r;
+        n->ty = l->ty;
+        require_modifiable(l, "compound assignment");
+        if (is_pointer(l->ty) && is_integer(r->ty) && (n->op == ND_ADD || n->op == ND_SUB)) {
+            if (l->ty->base->kind == TY_VOID) error_at(n->loc, "arithmetic on a pointer to void");
+            n->rhs = make_cast(r, ty_long);
+            n->op_ty = l->ty;
+            return n;
+        }
+        if (is_integer(l->ty) && is_integer(r->ty)) {
+            if (n->op == ND_SHL || n->op == ND_SHR) n->op_ty = promote(l->ty);
+            else n->op_ty = result_type(promote(l->ty), promote(r->ty));
+            n->rhs = make_cast(r, n->op_ty);
+            return n;
+        }
+        invalid_operands(n, l->ty, r->ty);
+        n->op_ty = ty_int;
+        n->ty = ty_int;
+        return n;
+    }
+    case ND_COND: {
+        n->cond = check_scalar_cond(n->cond);
+        Node *a = checked_rvalue(n->then);
+        Node *b = checked_rvalue(n->els);
+        n->then = a;
+        n->els = b;
+        if (is_integer(a->ty) && is_integer(b->ty)) {
+            n->ty = result_type(promote(a->ty), promote(b->ty));
+            n->then = make_cast(a, n->ty);
+            n->els = make_cast(b, n->ty);
+        } else if (is_pointer(a->ty) && is_pointer(b->ty)) {
+            if (!pointee_compatible(a->ty, b->ty))
+                error_at(n->loc, "pointer type mismatch ('%s' and '%s')", type_name(a->ty), type_name(b->ty));
+            n->ty = a->ty->base->kind == TY_VOID ? a->ty : b->ty;
+            n->then = make_cast(a, n->ty);
+            n->els = make_cast(b, n->ty);
+        } else if (is_pointer(a->ty) && is_null_const(b)) {
+            n->ty = a->ty;
+            n->els = make_cast(b, n->ty);
+        } else if (is_pointer(b->ty) && is_null_const(a)) {
+            n->ty = b->ty;
+            n->then = make_cast(a, n->ty);
+        } else if (a->ty->kind == TY_VOID && b->ty->kind == TY_VOID) {
+            n->ty = ty_void;
+        } else {
+            error_at(n->loc, "incompatible operand types ('%s' and '%s')", type_name(a->ty), type_name(b->ty));
+            n->ty = ty_int;
+        }
+        return n;
+    }
+    case ND_COMMA:
+        n->lhs = check_expr(n->lhs);
+        n->rhs = checked_rvalue(n->rhs);
+        n->ty = n->rhs->ty;
+        return n;
+    case ND_CAST: {
+        Node *e = checked_rvalue(n->lhs);
+        n->lhs = e;
+        if (!n->decl_ty) { /* unary plus */
+            if (!is_integer(e->ty)) {
+                error_at(n->loc, "invalid argument type '%s' to unary expression", type_name(e->ty));
+                n->decl_ty = ty_int;
+            } else {
+                n->decl_ty = promote(e->ty);
+            }
+        }
+        n->ty = n->decl_ty;
+        if (n->ty->kind == TY_VOID) return n;
+        if (!is_scalar(n->ty)) {
+            error_at(n->loc, "cannot cast to non-scalar type '%s'", type_name(n->ty));
+            n->ty = ty_int;
+        } else if (!is_scalar(e->ty)) {
+            error_at(n->loc, "cannot cast from type '%s' to '%s'", type_name(e->ty), type_name(n->ty));
+        }
+        return n;
+    }
+    case ND_SIZEOF_TYPE:
+    case ND_SIZEOF_EXPR: {
+        Type *t;
+        if (n->kind == ND_SIZEOF_TYPE) {
+            t = n->decl_ty;
+        } else {
+            Node *e = check_expr(n->lhs);
+            t = e->ty;
+        }
+        long size = t->size;
+        if (t->kind == TY_VOID || t->kind == TY_FUNC || size < 0) {
+            error_at(n->loc, "invalid application of 'sizeof' to an incomplete type '%s'", type_name(t));
+            size = 1;
+        }
+        return make_num(size, ty_long, n->loc);
+    }
+    default:
+        error_at(n->loc, "unexpected %s node in expression", node_kind_name(n->kind));
+        n->ty = ty_int;
+        return n;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Declarations                                                        */
+/* ------------------------------------------------------------------ */
+
+static void declare_function(Node *n) {
+    Obj *fn = find_in(global_scope, n->name);
+    if (fn) {
+        if (!fn->is_function) {
+            error_at(n->loc, "redefinition of '%s' as a different kind of symbol", n->name);
+            n->var = NULL;
+            return;
+        }
+        if (!types_compatible(fn->ty, n->decl_ty)) {
+            error_at(n->loc, "conflicting types for '%s' (previously '%s', now '%s')", n->name,
+                     type_name(fn->ty), type_name(n->decl_ty));
+        } else if (n->decl_ty->has_proto && (!fn->ty->has_proto || n->body)) {
+            fn->ty = n->decl_ty;
+        }
+        if (n->storage == ST_STATIC) fn->is_static = 1;
+    } else {
+        fn = xalloc(sizeof(Obj));
+        fn->name = n->name;
+        fn->ty = n->decl_ty;
+        fn->loc = n->loc;
+        fn->is_function = 1;
+        fn->is_global = 1;
+        fn->is_static = n->storage == ST_STATIC;
+        fn->ir_name = xformat("@%s", n->name);
+        vec_push(&global_scope->objs, fn);
+        vec_push(&program->functions, fn);
+    }
+    if (n->body) {
+        if (fn->is_defined) {
+            error_at(n->loc, "redefinition of function '%s'", n->name);
+            n->var = NULL;
+            return;
+        }
+        fn->is_defined = 1;
+        fn->body = n->body;
+        fn->ty = n->decl_ty;
+    }
+    n->var = fn;
+}
+
+static long init_list_len(Type *ty, Node *init) {
+    if (init->kind == ND_INIT_LIST) return init->items.len;
+    if (init->kind == ND_STR && ty->base->kind == TY_CHAR) return init->str_len + 1;
+    return -1;
+}
+
+/* Completes 'int a[] = {...}' / 'char s[] = "..."'. */
+static Type *complete_array(Type *ty, Node *init, SrcLoc loc) {
+    if (ty->kind != TY_ARRAY || ty->array_len >= 0) return ty;
+    if (!init) {
+        error_at(loc, "definition of variable with array type needs an explicit size or an initializer");
+        return array_of(ty->base, 1);
+    }
+    long len = init_list_len(ty, init);
+    if (len < 0) {
+        error_at(init->loc, "array initializer must be an initializer list or string literal");
+        len = 1;
+    }
+    if (len == 0) {
+        error_at(init->loc, "zero-length arrays are not supported");
+        len = 1;
+    }
+    return array_of(ty->base, len);
+}
+
+/* Validates an initializer for a variable of type ty. For constant (global
+ * or static) initializers every scalar must fold to a constant. Returns the
+ * initializer with conversions applied. */
+static Node *check_init(Type *ty, Node *init, int constant) {
+    if (ty->kind == TY_ARRAY) {
+        if (init->kind == ND_STR && ty->base->kind == TY_CHAR) {
+            if (init->str_len > ty->array_len) error_at(init->loc, "initializer-string for char array is too long");
+            init->ty = array_of(ty_char, init->str_len + 1);
+            return init;
+        }
+        if (init->kind != ND_INIT_LIST) {
+            error_at(init->loc, "array initializer must be an initializer list%s",
+                     ty->base->kind == TY_CHAR ? " or string literal" : "");
+            return init;
+        }
+        if (init->items.len > ty->array_len) {
+            error_at(((Node *)init->items.items[ty->array_len])->loc, "excess elements in array initializer");
+            init->items.len = (int)ty->array_len;
+        }
+        for (int i = 0; i < init->items.len; i++)
+            init->items.items[i] = check_init(ty->base, init->items.items[i], constant);
+        init->ty = ty;
+        return init;
+    }
+    if (init->kind == ND_INIT_LIST) {
+        if (init->items.len != 1) {
+            error_at(init->loc, init->items.len ? "excess elements in scalar initializer"
+                                                : "scalar initializer cannot be empty");
+            return make_num(0, ty, init->loc);
+        }
+        return check_init(ty, init->items.items[0], constant);
+    }
+    if (constant && is_pointer(ty) && init->kind == ND_STR) {
+        if (ty->base->kind != TY_CHAR && ty->base->kind != TY_VOID)
+            error_at(init->loc, "incompatible pointer types initializing '%s' from a string literal",
+                     type_name(ty));
+        init->ty = array_of(ty_char, init->str_len + 1);
+        return init;
+    }
+    Node *e = assign_convert(checked_rvalue(init), ty, "initializing");
+    if (constant) {
+        long long v;
+        if (!const_eval(e, &v)) {
+            error_at(init->loc, "initializer element is not a compile-time constant");
+            return make_num(0, is_pointer(ty) ? ty_long : ty, init->loc);
+        }
+        return make_num(v, ty, init->loc);
+    }
+    return e;
+}
+
+static void check_var_type(Type *ty, const char *name, SrcLoc loc) {
+    Type *t = ty;
+    while (t->kind == TY_ARRAY) t = t->base;
+    if (t->kind == TY_VOID) error_at(loc, "variable '%s' has incomplete type '%s'", name, type_name(ty));
+}
+
+static void declare_global(Node *n) {
+    Type *ty = n->decl_ty;
+    check_var_type(ty, n->name, n->loc);
+    int is_extern = n->storage == ST_EXTERN && !n->init;
+    if (!is_extern) ty = complete_array(ty, n->init, n->loc);
+    Obj *g = find_in(global_scope, n->name);
+    if (g) {
+        if (g->is_function) {
+            error_at(n->loc, "redefinition of '%s' as a different kind of symbol", n->name);
+            return;
+        }
+        if (!types_compatible(g->ty, ty)) {
+            error_at(n->loc, "conflicting types for '%s' (previously '%s', now '%s')", n->name, type_name(g->ty),
+                     type_name(ty));
+            return;
+        }
+        if (g->ty->kind == TY_ARRAY && g->ty->array_len < 0) g->ty = ty;
+        if (n->init && g->init) {
+            error_at(n->loc, "redefinition of '%s'", n->name);
+            return;
+        }
+    } else {
+        g = xalloc(sizeof(Obj));
+        g->name = n->name;
+        g->ty = ty;
+        g->loc = n->loc;
+        g->is_global = 1;
+        g->is_static = n->storage == ST_STATIC;
+        g->ir_name = xformat("@%s", n->name);
+        vec_push(&global_scope->objs, g);
+        vec_push(&program->globals, g);
+    }
+    n->var = g;
+    if (!is_extern) g->is_defined = 1;
+    if (n->init) g->init = check_init(g->ty, n->init, 1);
+}
+
+static Obj *new_local(const char *name, Type *ty, SrcLoc loc) {
+    if (find_in(scope, name)) error_at(loc, "redefinition of '%s'", name);
+    Obj *o = xalloc(sizeof(Obj));
+    o->name = xstrdup(name);
+    o->ty = ty;
+    o->loc = loc;
+    o->ir_name = xformat("%%%s.%d", name, ++local_counter);
+    vec_push(&scope->objs, o);
+    vec_push(&cur_fn->locals, o);
+    return o;
+}
+
+static void check_local_decl(Node *n) {
+    check_var_type(n->decl_ty, n->name, n->loc);
+    if (n->storage == ST_EXTERN) {
+        Scope *saved = scope;
+        scope = global_scope;
+        declare_global(n);
+        scope = saved;
+        if (n->var) vec_push(&scope->objs, n->var);
         return;
     }
-
-    new_scope->symbols = NULL;
-    new_scope->parent = analyzer->current_scope;
-    new_scope->children = NULL;
-    new_scope->child_count = 0;
-
-    // Add the new scope as a child of the current scope
-    analyzer->current_scope->child_count++;
-    analyzer->current_scope->children = realloc(
-        analyzer->current_scope->children,
-        analyzer->current_scope->child_count * sizeof(Scope*)
-    );
-    analyzer->current_scope->children[analyzer->current_scope->child_count - 1] = new_scope;
-
-    // Make the new scope the current scope
-    analyzer->current_scope = new_scope;
-}
-
-void exit_scope(SemanticAnalyzer *analyzer) {
-    if (!analyzer || !analyzer->current_scope->parent) {
-        // Cannot exit from global scope
+    Type *ty = complete_array(n->decl_ty, n->init, n->loc);
+    if (n->storage == ST_STATIC) {
+        if (find_in(scope, n->name)) error_at(n->loc, "redefinition of '%s'", n->name);
+        Obj *g = xalloc(sizeof(Obj));
+        g->name = n->name;
+        g->ty = ty;
+        g->loc = n->loc;
+        g->is_global = 1;
+        g->is_static = 1;
+        g->is_defined = 1;
+        g->ir_name = xformat("@%s.%s.%d", cur_fn->name, n->name, ++static_counter);
+        if (n->init) g->init = check_init(ty, n->init, 1);
+        vec_push(&scope->objs, g);
+        vec_push(&program->globals, g);
+        n->var = g;
+        n->init = NULL; /* initialised statically, not on each entry */
         return;
     }
-
-    // Move up to the parent scope
-    analyzer->current_scope = analyzer->current_scope->parent;
+    /* As in C, the name is already in scope inside its own initializer. */
+    Obj *v = new_local(n->name, ty, n->loc);
+    n->var = v;
+    if (n->init) n->init = check_init(ty, n->init, 0);
 }
 
-int declare_symbol(SemanticAnalyzer *analyzer, const char *name, TypeInfo *type, 
-                   SymbolType symbol_type, int is_initialized) {
-    if (!analyzer || !name || !type) return 0;
+/* ------------------------------------------------------------------ */
+/* Statements                                                          */
+/* ------------------------------------------------------------------ */
 
-    // Check if the symbol already exists in the current scope
-    SymbolEntry *current = analyzer->current_scope->symbols;
-    while (current) {
-        if (strcmp(current->name, name) == 0) {
-            set_error(analyzer, "Redeclaration of symbol");
-            return 0;
+static void check_stmt(Node *n);
+
+static void check_block_items(Node *blk) {
+    for (int i = 0; i < blk->items.len; i++) check_stmt(blk->items.items[i]);
+}
+
+static void check_stmt(Node *n) {
+    switch (n->kind) {
+    case ND_BLOCK:
+        enter_scope();
+        check_block_items(n);
+        leave_scope();
+        return;
+    case ND_DECL_GROUP:
+        for (int i = 0; i < n->items.len; i++) {
+            Node *d = n->items.items[i];
+            if (d->kind == ND_FUNC) declare_function(d);
+            else check_local_decl(d);
         }
-        current = current->next;
-    }
-
-    // Create a new symbol entry
-    SymbolEntry *entry = (SymbolEntry*)malloc(sizeof(SymbolEntry));
-    if (!entry) {
-        set_error(analyzer, "Out of memory");
-        return 0;
-    }
-
-    entry->name = strdup(name);
-    entry->type_info = type;
-    entry->symbol_type = symbol_type;
-    entry->is_initialized = is_initialized;
-    entry->parameter_count = 0; // Set for functions if needed
-    entry->param_types = NULL;
-    entry->next = analyzer->current_scope->symbols;
-    analyzer->current_scope->symbols = entry;
-
-    return 1;
-}
-
-int declare_function(SemanticAnalyzer *analyzer, const char *name, TypeInfo *return_type,
-                    TypeInfo **param_types, int param_count) {
-    if (!declare_symbol(analyzer, name, return_type, SYMBOL_FUNCTION, 1)) {
-        return 0;
-    }
-    
-    SymbolEntry *entry = analyzer->current_scope->symbols;
-    entry->parameter_count = param_count;
-    
-    if (param_count > 0) {
-        entry->param_types = (TypeInfo**)malloc(param_count * sizeof(TypeInfo*));
-        for (int i = 0; i < param_count; i++) {
-            entry->param_types[i] = param_types[i];
-        }
-    }
-    
-    return 1;
-}
-
-SymbolEntry* lookup_symbol(SemanticAnalyzer *analyzer, const char *name) {
-    if (!analyzer || !name) return NULL;
-
-    // Start from the current scope and work upward
-    Scope *scope = analyzer->current_scope;
-    while (scope) {
-        SymbolEntry *entry = scope->symbols;
-        while (entry) {
-            if (strcmp(entry->name, name) == 0) {
-                return entry;
+        return;
+    case ND_EXPR_STMT:
+        n->lhs = check_expr(n->lhs);
+        if (n->lhs->ty->kind == TY_FUNC) n->lhs = rvalue(n->lhs);
+        return;
+    case ND_IF:
+        n->cond = check_scalar_cond(n->cond);
+        check_stmt(n->then);
+        if (n->els) check_stmt(n->els);
+        return;
+    case ND_WHILE:
+    case ND_DO:
+        n->cond = check_scalar_cond(n->cond);
+        check_stmt(n->body);
+        return;
+    case ND_FOR:
+        enter_scope();
+        if (n->init) check_stmt(n->init);
+        if (n->cond) n->cond = check_scalar_cond(n->cond);
+        if (n->inc) n->inc = check_expr(n->inc);
+        check_stmt(n->body);
+        leave_scope();
+        return;
+    case ND_RETURN: {
+        Type *ret = cur_fn->ty->ret;
+        if (n->lhs) {
+            Node *e = checked_rvalue(n->lhs);
+            if (ret->kind == TY_VOID) {
+                if (e->ty->kind != TY_VOID)
+                    error_at(n->loc, "void function '%s' should not return a value", cur_fn->name);
+                n->lhs = e;
+                return;
             }
-            entry = entry->next;
+            n->lhs = assign_convert(e, ret, "returning");
+        } else if (ret->kind != TY_VOID) {
+            error_at(n->loc, "non-void function '%s' should return a value", cur_fn->name);
         }
-        scope = scope->parent;
+        return;
     }
-
-    return NULL; // Symbol not found
-}
-
-void print_symbol_table(SemanticAnalyzer *analyzer) {
-    if (!analyzer) return;
-
-    printf("Symbol Table:\n");
-    
-    // This would require a separate function to recursively print scopes
-    // For now, just print the current scope
-    printf("Current Scope:\n");
-    SymbolEntry *entry = analyzer->current_scope->symbols;
-    while (entry) {
-        printf("  %s: %s (%s, %s)\n", 
-               entry->name, 
-               entry->type_info->name, 
-               entry->symbol_type == SYMBOL_VARIABLE ? "variable" : 
-               entry->symbol_type == SYMBOL_FUNCTION ? "function" : "parameter",
-               entry->is_initialized ? "initialized" : "uninitialized");
-        entry = entry->next;
+    case ND_BREAK:
+    case ND_CONTINUE:
+    case ND_NULL_STMT:
+        return;
+    default:
+        error_at(n->loc, "unexpected %s node in statement", node_kind_name(n->kind));
     }
 }
 
-static void set_error(SemanticAnalyzer *analyzer, const char *message) {
-    analyzer->has_error = 1;
-    snprintf(analyzer->error_message, sizeof(analyzer->error_message), "Semantic error: %s", message);
-    fprintf(stderr, "%s\n", analyzer->error_message);
-} 
+static void check_function(Node *n) {
+    Obj *fn = n->var;
+    cur_fn = fn;
+    local_counter = 0;
+    Type *ft = fn->ty;
+    if (strcmp(fn->name, "main") == 0 && ft->ret->kind != TY_INT)
+        error_at(n->loc, "'main' must return 'int'");
+    enter_scope();
+    fn->nparams = ft->nparams;
+    fn->params = xalloc(sizeof(Obj *) * (size_t)(ft->nparams ? ft->nparams : 1));
+    for (int i = 0; i < ft->nparams; i++) {
+        const char *name = n->param_names[i] ? n->param_names[i] : xformat("__unnamed%d", i);
+        fn->params[i] = new_local(name, ft->params[i], n->param_locs[i]);
+    }
+    /* the outermost block shares the parameters' scope */
+    check_block_items(n->body);
+    leave_scope();
+    cur_fn = NULL;
+}
+
+int analyze_program(Program *prog) {
+    int errors_before = error_count();
+    program = prog;
+    scope = NULL;
+    enter_scope();
+    global_scope = scope;
+    static_counter = 0;
+
+    /* Pre-pass: every function signature is visible everywhere. */
+    for (int i = 0; i < prog->items.len; i++) {
+        Node *n = prog->items.items[i];
+        if (n->kind == ND_FUNC) declare_function(n);
+    }
+    for (int i = 0; i < prog->items.len; i++) {
+        Node *n = prog->items.items[i];
+        if (n->kind == ND_DECL) declare_global(n);
+        else if (n->kind == ND_FUNC && n->body && n->var && n->var->body == n->body) check_function(n);
+    }
+    return error_count() == errors_before;
+}

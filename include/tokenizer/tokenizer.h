@@ -1,76 +1,41 @@
 #ifndef TOKENIZER_H
 #define TOKENIZER_H
 
-#include <stdio.h>
+#include "../common/common.h"
 
-// Maximum token length
-#define MAX_TOKEN_LEN 100
+typedef enum {
+    TK_IDENT,   /* identifiers */
+    TK_KEYWORD, /* reserved words: int, if, return, ... */
+    TK_NUM,     /* integer literals (decimal, octal, hex) */
+    TK_CHAR,    /* character literals: 'a', '\n' (value in ival) */
+    TK_STR,     /* string literals (decoded bytes in str/str_len) */
+    TK_PUNCT,   /* operators and punctuation */
+    TK_EOF
+} TokenKind;
 
-/**
- * Enum for different types of tokens in C language
- */
-enum TokenType {
-    TOKEN_IDENTIFIER,  // Variable names, function names
-    TOKEN_KEYWORD,     // C keywords like if, while, for, etc.
-    TOKEN_NUMBER,      // Numeric literals
-    TOKEN_STRING,      // String literals
-    TOKEN_OPERATOR,    // Operators like +, -, *, /, =, etc.
-    TOKEN_PUNCTUATOR,  // Punctuation marks like (, ), {, }, ;, etc.
-    TOKEN_EOF          // End of file
-};
-
-/**
- * Structure to represent a token
- */
-typedef struct Token {
-    enum TokenType type;             // Type of the token
-    char value[MAX_TOKEN_LEN];       // String value of the token
+typedef struct {
+    TokenKind kind;
+    char *text;       /* spelling as written in the source */
+    long long ival;   /* TK_NUM / TK_CHAR value */
+    int is_long;      /* TK_NUM: literal has type long */
+    char *str;        /* TK_STR: decoded bytes (NUL-terminated) */
+    int str_len;      /* TK_STR: number of decoded bytes, excluding NUL */
+    SrcLoc loc;
 } Token;
 
-/**
- * Extracts the next token from the input file
- * 
- * @param file The input file to read from
- * @return The next token found in the input
- */
-Token get_next_token(FILE *file);
+typedef struct {
+    Token *tokens;
+    int count;
+} TokenArray;
 
-/**
- * Checks if a string is a C keyword
- * 
- * @param str The string to check
- * @return 1 if the string is a keyword, 0 otherwise
- */
-int is_keyword(const char *str);
+/* Reads and tokenizes a whole file. Returns NULL if the file cannot be read.
+ * Lexical errors are reported through error_at(). */
+TokenArray *tokenize_file(const char *path);
 
-/**
- * Initializes the tokenizer with a file
- * 
- * @param filename The name of the file to tokenize
- * @return File pointer if successful, NULL otherwise
- */
-FILE* init_tokenizer(const char *filename);
+/* Tokenizes an in-memory buffer. */
+TokenArray *tokenize_string(const char *filename, const char *src);
 
-/**
- * Closes the tokenizer and frees resources
- * 
- * @param file The file pointer to close
- */
-void close_tokenizer(FILE *file);
+const char *token_kind_name(TokenKind kind);
+void print_tokens(const TokenArray *toks);
 
-/**
- * Prints token information for debugging
- * 
- * @param token The token to print
- */
-void print_token(Token token);
-
-/**
- * Gets a string representation of a token type
- * 
- * @param type The token type
- * @return String representation of the token type
- */
-const char* get_token_type_string(enum TokenType type);
-
-#endif /* TOKENIZER_H */
+#endif

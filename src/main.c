@@ -1,146 +1,195 @@
-#include "../include/tokenizer/tokenizer.h"
+/*
+ * ccompiler driver: source -> tokens -> AST -> analysed AST -> LLVM IR,
+ * then (unless -S) clang turns the IR into a native executable.
+ */
+#include "../include/codegen/codegen.h"
+#include "../include/common/common.h"
 #include "../include/parser/parser.h"
 #include "../include/semantic/semantic.h"
-#include "../include/codegen/codegen.h"
+#include "../include/tokenizer/tokenizer.h"
+
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
-void print_usage(const char *program_name) {
-    printf("Usage: %s <input_file> [output_file] [-v]\n", program_name);
-    printf("  input_file   - C source file to compile\n");
-    printf("  output_file  - Optional output file for LLVM IR (default: output.ll)\n");
-    printf("  -v           - Verbose output (displays tokens and debug info)\n");
+extern char **environ;
+
+#define CCOMPILER_VERSION "1.0.0"
+
+static void usage(FILE *f) {
+    fputs("usage: ccompiler [options] <file.c>\n"
+          "\n"
+          "options:\n"
+          "  -o <path>          write output to <path> (default: a.out, or <file>.ll with -S;\n"
+          "                     '-' writes IR to stdout)\n"
+          "  -S                 emit LLVM IR instead of linking an executable\n"
+          "  -O0 .. -O3         optimisation level passed to clang when linking (default -O0)\n"
+          "  --target <triple>  set the module's target triple (also passed to clang)\n"
+          "  --emit-tokens      print the token stream and exit\n"
+          "  --emit-ast         print the analysed syntax tree and exit\n"
+          "  -v                 print the clang command line before running it\n"
+          "  -h, --help         show this help\n"
+          "  --version          show the version\n"
+          "\n"
+          "environment:\n"
+          "  CLANG              clang used to compile the IR (default: clang)\n",
+          f);
 }
 
-int main(int argc, char *argv[]) {
-    if (argc < 2) {
-        print_usage(argv[0]);
+static char *default_ir_name(const char *input) {
+    const char *base = strrchr(input, '/');
+    base = base ? base + 1 : input;
+    size_t n = strlen(base);
+    if (n > 2 && strcmp(base + n - 2, ".c") == 0) n -= 2;
+    return xformat("%.*s.ll", (int)n, base);
+}
+
+static int write_file(const char *path, const char *text) {
+    if (strcmp(path, "-") == 0) {
+        fputs(text, stdout);
         return 1;
     }
-    
-    const char *input_filename = NULL;
-    const char *output_filename = "output.ll";
-    int verbose = 0;
-    
-    // Parse command line arguments
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "ccompiler: error: cannot open '%s' for writing\n", path);
+        return 0;
+    }
+    fputs(text, f);
+    int ok = fclose(f) == 0;
+    if (!ok) fprintf(stderr, "ccompiler: error: failed to write '%s'\n", path);
+    return ok;
+}
+
+static int run_clang(const char *ir_path, const char *output, const char *opt, const char *target, int verbose) {
+    const char *clang = getenv("CLANG");
+    if (!clang || !*clang) clang = "clang";
+    const char *argv[16];
+    int argc = 0;
+    argv[argc++] = clang;
+    argv[argc++] = "-Wno-override-module";
+    argv[argc++] = opt;
+    if (target) {
+        argv[argc++] = "-target";
+        argv[argc++] = target;
+    }
+    argv[argc++] = ir_path;
+    argv[argc++] = "-o";
+    argv[argc++] = output;
+    argv[argc] = NULL;
+    if (verbose) {
+        for (int i = 0; i < argc; i++) fprintf(stderr, "%s%s", i ? " " : "", argv[i]);
+        fputc('\n', stderr);
+    }
+    pid_t pid;
+    int rc = posix_spawnp(&pid, clang, NULL, NULL, (char *const *)argv, environ);
+    if (rc != 0) {
+        fprintf(stderr, "ccompiler: error: cannot run '%s' (set CLANG to the clang executable)\n", clang);
+        return 0;
+    }
+    int status;
+    if (waitpid(pid, &status, 0) < 0) return 0;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "ccompiler: error: '%s' failed to compile the generated IR\n", clang);
+        return 0;
+    }
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    const char *input = NULL, *output = NULL, *target = NULL, *opt = "-O0";
+    int emit_ir = 0, emit_tokens = 0, emit_ast = 0, verbose = 0;
+
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-v") == 0) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-o") || !strcmp(a, "--target")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "ccompiler: error: missing argument to '%s'\n", a);
+                return 2;
+            }
+            if (a[1] == 'o') output = argv[++i];
+            else target = argv[++i];
+        } else if (!strcmp(a, "-S")) {
+            emit_ir = 1;
+        } else if (!strcmp(a, "-O0") || !strcmp(a, "-O1") || !strcmp(a, "-O2") || !strcmp(a, "-O3")) {
+            opt = a;
+        } else if (!strcmp(a, "--emit-tokens")) {
+            emit_tokens = 1;
+        } else if (!strcmp(a, "--emit-ast")) {
+            emit_ast = 1;
+        } else if (!strcmp(a, "-v")) {
             verbose = 1;
-        } else if (input_filename == NULL) {
-            input_filename = argv[i];
+        } else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+            usage(stdout);
+            return 0;
+        } else if (!strcmp(a, "--version")) {
+            printf("ccompiler %s\n", CCOMPILER_VERSION);
+            return 0;
+        } else if (a[0] == '-' && a[1] != '\0') {
+            fprintf(stderr, "ccompiler: error: unknown option '%s'\n", a);
+            usage(stderr);
+            return 2;
+        } else if (input) {
+            fprintf(stderr, "ccompiler: error: only one input file is supported\n");
+            return 2;
         } else {
-            output_filename = argv[i];
+            input = a;
         }
     }
-    
-    if (input_filename == NULL) {
-        fprintf(stderr, "Error: No input file specified\n");
-        print_usage(argv[0]);
-        return 1;
+    if (!input) {
+        usage(stderr);
+        return 2;
     }
-    
-    // Initialize the parser
-    Parser *parser = init_parser(input_filename);
-    if (!parser) {
-        fprintf(stderr, "Error: Failed to initialize parser\n");
-        return 1;
+
+    int status = 1;
+    TokenArray *toks = tokenize_file(input);
+    if (!toks) {
+        fprintf(stderr, "ccompiler: error: cannot read '%s'\n", input);
+        goto done;
     }
-    
-    // Show tokens if in verbose mode
-    if (verbose) {
-        FILE *file = fopen(input_filename, "r");
-        if (file) {
-            printf("\nTokens from lexical analysis:\n");
-            Token token;
-            do {
-                token = get_next_token(file);
-                print_token(token);
-            } while (token.type != TOKEN_EOF);
-            fclose(file);
-        }
+    if (emit_tokens) {
+        print_tokens(toks);
+        status = error_count() ? 1 : 0;
+        goto done;
     }
-    
-    // Parse the input file
-    printf("Parsing %s...\n", input_filename);
-    ASTNode *ast = parse_program(parser);
-    if (!ast || parser->has_error) {
-        fprintf(stderr, "Error: Parsing failed\n");
-        free_parser(parser);
-        return 1;
+
+    Program *prog = parse_program(toks);
+    if (error_count()) goto done;
+    if (!analyze_program(prog)) goto done;
+    if (emit_ast) {
+        print_ast(prog);
+        status = 0;
+        goto done;
     }
-    
-    printf("Parsing successful!\n");
-    
-    // Print the AST (for debugging)
-    printf("\nAbstract Syntax Tree:\n");
-    print_ast(ast, 0);
-    
-    // Initialize the semantic analyzer
-    SemanticAnalyzer *analyzer = init_semantic_analyzer();
-    if (!analyzer) {
-        fprintf(stderr, "Error: Failed to initialize semantic analyzer\n");
-        free_ast_node(ast);
-        free_parser(parser);
-        return 1;
+
+    CodegenOptions cg = {input, target};
+    char *ir = generate_ir(prog, &cg);
+
+    if (emit_ir) {
+        if (!output) output = default_ir_name(input);
+        status = write_file(output, ir) ? 0 : 1;
+        free(ir);
+        goto done;
     }
-    
-    // Perform semantic analysis
-    printf("\nPerforming semantic analysis...\n");
-    if (!analyze_ast(analyzer, ast)) {
-        fprintf(stderr, "Error: Semantic analysis failed\n");
-        free_semantic_analyzer(analyzer);
-        free_ast_node(ast);
-        free_parser(parser);
-        return 1;
+
+    if (!output) output = "a.out";
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+    char *tmp = xformat("%s/ccompilerXXXXXX.ll", tmpdir);
+    int fd = mkstemps(tmp, 3);
+    if (fd < 0) {
+        fprintf(stderr, "ccompiler: error: cannot create a temporary file in %s\n", tmpdir);
+        free(ir);
+        goto done;
     }
-    
-    printf("Semantic analysis successful!\n");
-    
-    if (verbose) {
-        printf("\nSymbol Table:\n");
-        print_symbol_table(analyzer);
-    }
-    
-    // Initialize the code generator
-    CodeGenerator *generator = init_code_generator(output_filename);
-    if (!generator) {
-        fprintf(stderr, "Error: Failed to initialize code generator\n");
-        free_semantic_analyzer(analyzer);
-        free_ast_node(ast);
-        free_parser(parser);
-        return 1;
-    }
-    
-    // Set optimization level (0-3)
-    set_optimization_level(generator, 1);
-    
-    // Generate code
-    printf("\nGenerating code to %s...\n", output_filename);
-    if (!generate_code(generator, ast)) {
-        fprintf(stderr, "Error: Code generation failed\n");
-        free_code_generator(generator);
-        free_semantic_analyzer(analyzer);
-        free_ast_node(ast);
-        free_parser(parser);
-        return 1;
-    }
-    
-    printf("Code generation successful!\n");
-    
-    if (verbose) {
-        printf("\nTo run the generated LLVM IR, use:\n");
-        printf("  llc %s -o output.s\n", output_filename);
-        printf("  gcc output.s -o output\n");
-        printf("  ./output\n");
-    }
-    
-    // Clean up
-    free_code_generator(generator);
-    free_semantic_analyzer(analyzer);
-    free_ast_node(ast);
-    free_parser(parser);
-    
-    printf("\nCompilation completed successfully!\n");
-    return 0;
+    close(fd);
+    if (write_file(tmp, ir) && run_clang(tmp, output, opt, target, verbose)) status = 0;
+    unlink(tmp);
+    free(ir);
+
+done:
+    arena_free_all();
+    return status;
 }

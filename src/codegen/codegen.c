@@ -1,683 +1,694 @@
+/*
+ * LLVM IR generation.
+ *
+ * Conventions:
+ *   - every local variable and parameter lives in an alloca emitted in the
+ *     entry block (mem2reg/SROA turn them into SSA values when optimising);
+ *   - expression values are i8/i32/i64/ptr matching the C type; conditions
+ *     are computed as i1 directly when possible (gen_cond);
+ *   - names: temporaries %tN, parameters %.pN, locals %name.N, labels
+ *     LN.what, string constants @.str.N - none of these can collide;
+ *   - a block that has been terminated (ret/br) is never appended to: any
+ *     further code goes into a fresh (unreachable) block.
+ */
 #include "../../include/codegen/codegen.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// Forward declarations
-static int generate_node(CodeGenerator *generator, ASTNode *node, char *result_reg, size_t result_size);
-static void set_error(CodeGenerator *generator, const char *message);
+static StrBuf *out;      /* current function body */
+static StrBuf consts;    /* string literal globals */
+static int tmp_id;
+static int label_id;
+static int str_id;
+static int terminated;
+static const char *cur_label;
+static Obj *cur_fn;
 
-CodeGenerator* init_code_generator(const char *output_filename) {
-    FILE *output_file = fopen(output_filename, "w");
-    if (!output_file) {
-        fprintf(stderr, "Error: Could not open output file %s\n", output_filename);
-        return NULL;
+#define MAX_LOOP_DEPTH 256
+static const char *break_stack[MAX_LOOP_DEPTH];
+static const char *continue_stack[MAX_LOOP_DEPTH];
+static int loop_depth;
+
+/* ------------------------------------------------------------------ */
+/* Emission helpers                                                    */
+/* ------------------------------------------------------------------ */
+
+static const char *new_tmp(void) { return xformat("%%t%d", ++tmp_id); }
+
+static const char *new_label(const char *what) { return xformat("L%d.%s", ++label_id, what); }
+
+static void place_label(const char *label) {
+    sb_printf(out, "%s:\n", label);
+    terminated = 0;
+    cur_label = label;
+}
+
+static void emit(const char *fmt, ...) {
+    if (terminated) place_label(new_label("dead"));
+    va_list ap;
+    va_start(ap, fmt);
+    sb_puts(out, "  ");
+    sb_vprintf(out, fmt, ap);
+    sb_putc(out, '\n');
+    va_end(ap);
+}
+
+/* Emits a terminator (br/ret); the current block is then closed. */
+static void emit_term(const char *fmt, ...) {
+    if (terminated) place_label(new_label("dead"));
+    va_list ap;
+    va_start(ap, fmt);
+    sb_puts(out, "  ");
+    sb_vprintf(out, fmt, ap);
+    sb_putc(out, '\n');
+    va_end(ap);
+    terminated = 1;
+}
+
+/* Starts a new block, falling through from the current one if it is open. */
+static void emit_label(const char *label) {
+    if (!terminated) emit_term("br label %%%s", label);
+    place_label(label);
+}
+
+static const char *llty(Type *t) {
+    switch (t->kind) {
+    case TY_VOID: return "void";
+    case TY_CHAR: return "i8";
+    case TY_INT: return "i32";
+    case TY_LONG: return "i64";
+    case TY_PTR: return "ptr";
+    case TY_ARRAY: return xformat("[%ld x %s]", t->array_len, llty(t->base));
+    case TY_FUNC: break;
     }
-
-    CodeGenerator *generator = (CodeGenerator*)malloc(sizeof(CodeGenerator));
-    if (!generator) {
-        fclose(output_file);
-        return NULL;
-    }
-
-    generator->output_file = output_file;
-    generator->temp_counter = 0;
-    generator->label_counter = 0;
-    generator->has_error = 0;
-    generator->var_count = 0;
-    generator->function_count = 0;
-    generator->current_function = NULL;
-    generator->optimize_level = 0;
-    generator->enable_inlining = 0;
-    generator->enable_constant_folding = 0;
-    memset(generator->error_message, 0, sizeof(generator->error_message));
-
-    // Write LLVM IR module header
-    fprintf(output_file, "; LLVM IR Generated Code\n");
-    fprintf(output_file, "target triple = \"x86_64-unknown-linux-gnu\"\n\n");
-
-    // Write declarations for C standard library functions
-    fprintf(output_file, "declare i32 @printf(i8* nocapture readonly, ...)\n");
-    fprintf(output_file, "declare i32 @scanf(i8* nocapture readonly, ...)\n\n");
-
-    return generator;
+    fatal("internal error: no LLVM type for '%s'", type_name(t));
 }
 
-void free_code_generator(CodeGenerator *generator) {
-    if (generator) {
-        if (generator->output_file) {
-            fclose(generator->output_file);
-        }
-        free(generator);
+static int bits(Type *t) {
+    switch (t->kind) {
+    case TY_CHAR: return 8;
+    case TY_INT: return 32;
+    case TY_LONG: return 64;
+    default: return 64;
     }
 }
 
-int generate_code(CodeGenerator *generator, ASTNode *ast) {
-    if (!generator || !ast) return 0;
-
-    generator->has_error = 0;
-    char result_reg[32] = {0};
-    return generate_node(generator, ast, result_reg, sizeof(result_reg));
+static const char *zero_of(Type *t) {
+    if (t->kind == TY_PTR) return "null";
+    if (t->kind == TY_ARRAY) return "zeroinitializer";
+    return "0";
 }
 
-void set_optimization_level(CodeGenerator *generator, int level) {
-    if (!generator) return;
-    
-    generator->optimize_level = level;
-    
-    switch (level) {
-        case 0:
-            generator->enable_inlining = 0;
-            generator->enable_constant_folding = 0;
-            break;
-        case 1:
-            generator->enable_inlining = 0;
-            generator->enable_constant_folding = 1;
-            break;
-        case 2:
-        case 3:
-            generator->enable_inlining = 1;
-            generator->enable_constant_folding = 1;
-            break;
+static void escape_bytes(StrBuf *sb, const char *s, int len, long total) {
+    sb_puts(sb, "c\"");
+    for (long i = 0; i < total; i++) {
+        unsigned char c = i < len ? (unsigned char)s[i] : 0;
+        if (c >= 32 && c < 127 && c != '"' && c != '\\') sb_putc(sb, (char)c);
+        else sb_printf(sb, "\\%02X", c);
     }
+    sb_putc(sb, '"');
 }
 
-void generate_temp(CodeGenerator *generator, char *buf, size_t size) {
-    snprintf(buf, size, "t%d", generator->temp_counter++);
+static const char *string_global(Node *n) {
+    const char *name = xformat("@.str.%d", str_id++);
+    sb_printf(&consts, "%s = private unnamed_addr constant [%d x i8] ", name, n->str_len + 1);
+    escape_bytes(&consts, n->str, n->str_len, n->str_len + 1);
+    sb_puts(&consts, ", align 1\n");
+    return name;
 }
 
-void generate_label(CodeGenerator *generator, char *buf, size_t size) {
-    snprintf(buf, size, "label%d", generator->label_counter++);
-}
+/* ------------------------------------------------------------------ */
+/* Expressions                                                         */
+/* ------------------------------------------------------------------ */
 
-void add_local_var(CodeGenerator *generator, const char *name, TypeInfo *type, int is_alloca) {
-    if (generator->var_count >= MAX_VARS) {
-        set_error(generator, "Too many local variables");
-        return;
-    }
-    
-    VarInfo *var = &generator->local_vars[generator->var_count++];
-    strncpy(var->name, name, MAX_TOKEN_LEN - 1);
-    var->name[MAX_TOKEN_LEN - 1] = '\0';
-    var->type = type;
-    var->is_alloca = is_alloca;
-    
-    if (is_alloca) {
-        strcpy(var->reg, name);
+static const char *gen_expr(Node *n);
+static const char *gen_cond(Node *n);
+
+static const char *convert(const char *v, Type *from, Type *to) {
+    if (to->kind == TY_VOID) return NULL;
+    if (from->kind == TY_ARRAY) fatal("internal error: array value not decayed");
+    const char *a = llty(from), *b = llty(to);
+    if (strcmp(a, b) == 0) return v;
+    const char *t = new_tmp();
+    if (is_integer(from) && is_integer(to)) {
+        emit("%s = %s %s %s to %s", t, bits(from) < bits(to) ? "sext" : "trunc", a, v, b);
+    } else if (is_pointer(from) && is_integer(to)) {
+        emit("%s = ptrtoint ptr %s to %s", t, v, b);
+    } else if (is_integer(from) && is_pointer(to)) {
+        if (strcmp(v, "0") == 0) return "null";
+        emit("%s = inttoptr %s %s to ptr", t, a, v);
     } else {
-        generate_temp(generator, var->reg, sizeof(var->reg));
+        fatal("internal error: cannot convert '%s' to '%s'", type_name(from), type_name(to));
+    }
+    return t;
+}
+
+static const char *gen_addr(Node *n) {
+    switch (n->kind) {
+    case ND_VAR:
+        return n->var->ir_name;
+    case ND_DEREF:
+        return gen_expr(n->lhs);
+    case ND_STR:
+        return string_global(n);
+    default:
+        fatal("internal error: not an lvalue (%s)", node_kind_name(n->kind));
     }
 }
 
-VarInfo* find_var(CodeGenerator *generator, const char *name) {
-    for (int i = 0; i < generator->var_count; i++) {
-        if (strcmp(generator->local_vars[i].name, name) == 0) {
-            return &generator->local_vars[i];
+static const char *load(Type *ty, const char *addr) {
+    const char *t = new_tmp();
+    emit("%s = load %s, ptr %s", t, llty(ty), addr);
+    return t;
+}
+
+static void store(Type *ty, const char *val, const char *addr) {
+    emit("store %s %s, ptr %s", llty(ty), val, addr);
+}
+
+static const char *gep(Type *elem, const char *ptr, const char *idx) {
+    const char *t = new_tmp();
+    emit("%s = getelementptr %s, ptr %s, i64 %s", t, llty(elem), ptr, idx);
+    return t;
+}
+
+static const char *zext_i1(const char *c) {
+    const char *t = new_tmp();
+    emit("%s = zext i1 %s to i32", t, c);
+    return t;
+}
+
+static const char *arith_op(NodeKind k) {
+    switch (k) {
+    case ND_ADD: return "add";
+    case ND_SUB: return "sub";
+    case ND_MUL: return "mul";
+    case ND_DIV: return "sdiv";
+    case ND_MOD: return "srem";
+    case ND_SHL: return "shl";
+    case ND_SHR: return "ashr";
+    case ND_BITAND: return "and";
+    case ND_BITOR: return "or";
+    case ND_BITXOR: return "xor";
+    default: fatal("internal error: not an arithmetic operator");
+    }
+}
+
+static int is_compare(NodeKind k) {
+    return k == ND_EQ || k == ND_NE || k == ND_LT || k == ND_LE || k == ND_GT || k == ND_GE;
+}
+
+static const char *gen_compare(Node *n) {
+    const char *l = gen_expr(n->lhs);
+    const char *r = gen_expr(n->rhs);
+    Type *t = n->lhs->ty;
+    int ptr = is_pointer(t);
+    const char *pred;
+    switch (n->kind) {
+    case ND_EQ: pred = "eq"; break;
+    case ND_NE: pred = "ne"; break;
+    case ND_LT: pred = ptr ? "ult" : "slt"; break;
+    case ND_LE: pred = ptr ? "ule" : "sle"; break;
+    case ND_GT: pred = ptr ? "ugt" : "sgt"; break;
+    default: pred = ptr ? "uge" : "sge"; break;
+    }
+    const char *c = new_tmp();
+    emit("%s = icmp %s %s %s, %s", c, pred, llty(t), l, r);
+    return c;
+}
+
+/* && and || with short-circuit evaluation; yields an i1. */
+static const char *gen_logical(Node *n) {
+    int is_and = n->kind == ND_LOGAND;
+    const char *rhs_label = new_label(is_and ? "and.rhs" : "or.rhs");
+    const char *end_label = new_label(is_and ? "and.end" : "or.end");
+    const char *l = gen_cond(n->lhs);
+    const char *lhs_end = cur_label;
+    if (is_and) emit_term("br i1 %s, label %%%s, label %%%s", l, rhs_label, end_label);
+    else emit_term("br i1 %s, label %%%s, label %%%s", l, end_label, rhs_label);
+    place_label(rhs_label);
+    const char *r = gen_cond(n->rhs);
+    const char *rhs_end = cur_label;
+    emit_label(end_label);
+    const char *t = new_tmp();
+    emit("%s = phi i1 [ %s, %%%s ], [ %s, %%%s ]", t, is_and ? "false" : "true", lhs_end, r, rhs_end);
+    return t;
+}
+
+/* Evaluates a scalar expression as a branch condition (i1). */
+static const char *gen_cond(Node *n) {
+    if (is_compare(n->kind)) return gen_compare(n);
+    if (n->kind == ND_LOGAND || n->kind == ND_LOGOR) return gen_logical(n);
+    if (n->kind == ND_NOT) {
+        const char *c = gen_cond(n->lhs);
+        const char *t = new_tmp();
+        emit("%s = xor i1 %s, true", t, c);
+        return t;
+    }
+    if (n->kind == ND_NUM) return n->ival ? "true" : "false";
+    const char *v = gen_expr(n);
+    const char *t = new_tmp();
+    emit("%s = icmp ne %s %s, %s", t, llty(n->ty), v, zero_of(n->ty));
+    return t;
+}
+
+static const char *gen_call(Node *n) {
+    Obj *fn = n->var;
+    Type *ft = fn->ty;
+    int nargs = n->items.len;
+    const char **vals = xalloc(sizeof(char *) * (size_t)(nargs ? nargs : 1));
+    for (int i = 0; i < nargs; i++) vals[i] = gen_expr(n->items.items[i]);
+    StrBuf args;
+    sb_init(&args);
+    for (int i = 0; i < nargs; i++) {
+        Node *a = n->items.items[i];
+        sb_printf(&args, "%s%s %s", i ? ", " : "", llty(a->ty), vals[i]);
+    }
+    StrBuf callee_ty;
+    sb_init(&callee_ty);
+    if (ft->variadic || !ft->has_proto) {
+        /* variadic calls must spell out the callee's function type */
+        sb_printf(&callee_ty, "%s (", llty(ft->ret));
+        for (int i = 0; i < ft->nparams; i++) sb_printf(&callee_ty, "%s%s", i ? ", " : "", llty(ft->params[i]));
+        sb_printf(&callee_ty, "%s...) ", ft->nparams ? ", " : "");
+    } else {
+        sb_printf(&callee_ty, "%s ", llty(ft->ret));
+    }
+    const char *result = NULL;
+    if (ft->ret->kind == TY_VOID) {
+        emit("call %s%s(%s)", callee_ty.data, fn->ir_name, args.data);
+    } else {
+        result = new_tmp();
+        emit("%s = call %s%s(%s)", result, callee_ty.data, fn->ir_name, args.data);
+    }
+    sb_free(&args);
+    sb_free(&callee_ty);
+    return result;
+}
+
+/* ++/-- and compound assignment share this: computes old op rhs. */
+static const char *apply_op(NodeKind op, Type *ty, const char *a, const char *b) {
+    if (is_pointer(ty)) {
+        if (op == ND_SUB) {
+            const char *neg = new_tmp();
+            emit("%s = sub i64 0, %s", neg, b);
+            b = neg;
         }
+        return gep(ty->base, a, b);
     }
-    return NULL;
+    const char *t = new_tmp();
+    emit("%s = %s %s %s, %s", t, arith_op(op), llty(ty), a, b);
+    return t;
 }
 
-void add_function(CodeGenerator *generator, const char *name, TypeInfo *return_type) {
-    if (generator->function_count >= MAX_FUNCTIONS) {
-        set_error(generator, "Too many functions");
+static const char *gen_cond_expr(Node *n) {
+    const char *then_label = new_label("cond.then");
+    const char *else_label = new_label("cond.else");
+    const char *end_label = new_label("cond.end");
+    const char *c = gen_cond(n->cond);
+    emit_term("br i1 %s, label %%%s, label %%%s", c, then_label, else_label);
+    place_label(then_label);
+    const char *a = gen_expr(n->then);
+    const char *a_end = cur_label;
+    emit_term("br label %%%s", end_label);
+    place_label(else_label);
+    const char *b = gen_expr(n->els);
+    const char *b_end = cur_label;
+    emit_term("br label %%%s", end_label);
+    place_label(end_label);
+    if (n->ty->kind == TY_VOID) return NULL;
+    const char *t = new_tmp();
+    emit("%s = phi %s [ %s, %%%s ], [ %s, %%%s ]", t, llty(n->ty), a, a_end, b, b_end);
+    return t;
+}
+
+static const char *gen_expr(Node *n) {
+    switch (n->kind) {
+    case ND_NUM:
+        if (is_pointer(n->ty)) return n->ival ? xformat("inttoptr (i64 %lld to ptr)", n->ival) : "null";
+        return xformat("%lld", n->ival);
+    case ND_VAR:
+    case ND_DEREF:
+        if (n->ty->kind == TY_ARRAY) return gen_addr(n);
+        return load(n->ty, gen_addr(n));
+    case ND_ADDR:
+        return gen_addr(n->lhs);
+    case ND_CALL:
+        return gen_call(n);
+    case ND_CAST: {
+        const char *v = gen_expr(n->lhs);
+        if (n->ty->kind == TY_VOID) return NULL;
+        return convert(v, n->lhs->ty, n->ty);
+    }
+    case ND_NEG: {
+        const char *v = gen_expr(n->lhs);
+        const char *t = new_tmp();
+        emit("%s = sub %s 0, %s", t, llty(n->ty), v);
+        return t;
+    }
+    case ND_BITNOT: {
+        const char *v = gen_expr(n->lhs);
+        const char *t = new_tmp();
+        emit("%s = xor %s %s, -1", t, llty(n->ty), v);
+        return t;
+    }
+    case ND_NOT:
+    case ND_EQ: case ND_NE: case ND_LT: case ND_LE: case ND_GT: case ND_GE:
+    case ND_LOGAND: case ND_LOGOR:
+        return zext_i1(gen_cond(n));
+    case ND_ADD: case ND_SUB: case ND_MUL: case ND_DIV: case ND_MOD: case ND_SHL: case ND_SHR:
+    case ND_BITAND: case ND_BITOR: case ND_BITXOR: {
+        const char *l = gen_expr(n->lhs);
+        const char *r = gen_expr(n->rhs);
+        const char *t = new_tmp();
+        emit("%s = %s %s %s, %s", t, arith_op(n->kind), llty(n->ty), l, r);
+        return t;
+    }
+    case ND_PTR_ADD:
+    case ND_PTR_SUB: {
+        const char *p = gen_expr(n->lhs);
+        const char *i = gen_expr(n->rhs);
+        return apply_op(n->kind == ND_PTR_ADD ? ND_ADD : ND_SUB, n->ty, p, i);
+    }
+    case ND_PTR_DIFF: {
+        const char *a = gen_expr(n->lhs);
+        const char *b = gen_expr(n->rhs);
+        const char *ai = new_tmp(), *bi = new_tmp(), *d = new_tmp();
+        emit("%s = ptrtoint ptr %s to i64", ai, a);
+        emit("%s = ptrtoint ptr %s to i64", bi, b);
+        emit("%s = sub i64 %s, %s", d, ai, bi);
+        long size = n->lhs->ty->base->size;
+        if (size <= 1) return d;
+        const char *q = new_tmp();
+        emit("%s = sdiv exact i64 %s, %ld", q, d, size);
+        return q;
+    }
+    case ND_ASSIGN: {
+        /* like clang, evaluate the right-hand side first */
+        const char *v = gen_expr(n->rhs);
+        const char *addr = gen_addr(n->lhs);
+        store(n->ty, v, addr);
+        return v;
+    }
+    case ND_ASSIGN_OP: {
+        const char *r = gen_expr(n->rhs);
+        const char *addr = gen_addr(n->lhs);
+        Type *lt = n->lhs->ty;
+        const char *old = load(lt, addr);
+        const char *res;
+        if (is_pointer(lt)) {
+            res = apply_op(n->op, lt, old, r);
+        } else {
+            const char *a = convert(old, lt, n->op_ty);
+            res = convert(apply_op(n->op, n->op_ty, a, r), n->op_ty, lt);
+        }
+        store(lt, res, addr);
+        return res;
+    }
+    case ND_PREINC: case ND_PREDEC: case ND_POSTINC: case ND_POSTDEC: {
+        Type *t = n->lhs->ty;
+        const char *addr = gen_addr(n->lhs);
+        const char *old = load(t, addr);
+        int inc = n->kind == ND_PREINC || n->kind == ND_POSTINC;
+        const char *res;
+        if (is_pointer(t)) {
+            res = apply_op(inc ? ND_ADD : ND_SUB, t, old, "1");
+        } else {
+            res = new_tmp();
+            emit("%s = %s %s %s, 1", res, inc ? "add" : "sub", llty(t), old);
+        }
+        store(t, res, addr);
+        return (n->kind == ND_PREINC || n->kind == ND_PREDEC) ? res : old;
+    }
+    case ND_COND:
+        return gen_cond_expr(n);
+    case ND_COMMA:
+        gen_expr(n->lhs);
+        return gen_expr(n->rhs);
+    default:
+        fatal("internal error: cannot generate %s", node_kind_name(n->kind));
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Statements                                                          */
+/* ------------------------------------------------------------------ */
+
+static void gen_local_init(const char *addr, Type *ty, Node *init) {
+    if (ty->kind == TY_ARRAY) {
+        if (init->kind == ND_STR) {
+            StrBuf sb;
+            sb_init(&sb);
+            escape_bytes(&sb, init->str, init->str_len, ty->array_len);
+            emit("store %s %s, ptr %s", llty(ty), sb.data, addr);
+            sb_free(&sb);
+            return;
+        }
+        emit("store %s zeroinitializer, ptr %s", llty(ty), addr);
+        for (int i = 0; i < init->items.len; i++) {
+            const char *elem = new_tmp();
+            emit("%s = getelementptr %s, ptr %s, i64 0, i64 %d", elem, llty(ty), addr, i);
+            gen_local_init(elem, ty->base, init->items.items[i]);
+        }
         return;
     }
-    
-    FunctionInfo *func = &generator->functions[generator->function_count++];
-    strncpy(func->name, name, MAX_TOKEN_LEN - 1);
-    func->name[MAX_TOKEN_LEN - 1] = '\0';
-    func->return_type = return_type;
-    func->param_count = 0;
-    
-    generator->current_function = func;
+    store(ty, gen_expr(init), addr);
 }
 
-FunctionInfo* find_function(CodeGenerator *generator, const char *name) {
-    for (int i = 0; i < generator->function_count; i++) {
-        if (strcmp(generator->functions[i].name, name) == 0) {
-            return &generator->functions[i];
+static void gen_stmt(Node *n) {
+    switch (n->kind) {
+    case ND_BLOCK:
+        for (int i = 0; i < n->items.len; i++) gen_stmt(n->items.items[i]);
+        return;
+    case ND_DECL_GROUP:
+        for (int i = 0; i < n->items.len; i++) {
+            Node *d = n->items.items[i];
+            if (d->kind == ND_DECL && d->init && d->var && !d->var->is_global)
+                gen_local_init(d->var->ir_name, d->var->ty, d->init);
         }
+        return;
+    case ND_EXPR_STMT:
+        gen_expr(n->lhs);
+        return;
+    case ND_NULL_STMT:
+        return;
+    case ND_IF: {
+        const char *then_label = new_label("if.then");
+        const char *else_label = n->els ? new_label("if.else") : NULL;
+        const char *end_label = new_label("if.end");
+        const char *c = gen_cond(n->cond);
+        emit_term("br i1 %s, label %%%s, label %%%s", c, then_label, else_label ? else_label : end_label);
+        place_label(then_label);
+        gen_stmt(n->then);
+        if (n->els) {
+            if (!terminated) emit_term("br label %%%s", end_label);
+            place_label(else_label);
+            gen_stmt(n->els);
+        }
+        emit_label(end_label);
+        return;
     }
-    return NULL;
-}
-
-static const char* type_to_llvm(TypeInfo *type) {
-    if (!type) return "i32";
-    
-    switch (type->type) {
-        case TYPE_VOID: return "void";
-        case TYPE_INT: return "i32";
-        case TYPE_CHAR: return "i8";
-        case TYPE_POINTER: {
-            static char buf[64];
-            snprintf(buf, sizeof(buf), "%s*", type_to_llvm(type->base_type));
-            return buf;
-        }
-        case TYPE_ARRAY: {
-            static char buf[64];
-            snprintf(buf, sizeof(buf), "[%d x %s]", type->array_size, type_to_llvm(type->base_type));
-            return buf;
-        }
-        case TYPE_STRUCT: {
-            static char buf[64];
-            snprintf(buf, sizeof(buf), "%%struct.%s", type->name + 7); // Skip "struct " prefix
-            return buf;
-        }
-        default: return "i32";
+    case ND_WHILE: {
+        const char *cond_label = new_label("while.cond");
+        const char *body_label = new_label("while.body");
+        const char *end_label = new_label("while.end");
+        emit_label(cond_label);
+        const char *c = gen_cond(n->cond);
+        emit_term("br i1 %s, label %%%s, label %%%s", c, body_label, end_label);
+        place_label(body_label);
+        break_stack[loop_depth] = end_label;
+        continue_stack[loop_depth++] = cond_label;
+        gen_stmt(n->body);
+        loop_depth--;
+        emit_term("br label %%%s", cond_label);
+        place_label(end_label);
+        return;
     }
-}
-
-static int generate_node(CodeGenerator *generator, ASTNode *node, char *result_reg, size_t result_size) {
-    if (!node) return 1;
-
-    switch (node->type) {
-        case NODE_PROGRAM: {
-            ProgramNode *program = (ProgramNode*)node;
-            for (int i = 0; i < program->declaration_count; i++) {
-                if (!generate_node(generator, program->declarations[i], NULL, 0)) {
-                    return 0;
-                }
-            }
-            return 1;
+    case ND_DO: {
+        const char *body_label = new_label("do.body");
+        const char *cond_label = new_label("do.cond");
+        const char *end_label = new_label("do.end");
+        emit_label(body_label);
+        break_stack[loop_depth] = end_label;
+        continue_stack[loop_depth++] = cond_label;
+        gen_stmt(n->body);
+        loop_depth--;
+        emit_label(cond_label);
+        const char *c = gen_cond(n->cond);
+        emit_term("br i1 %s, label %%%s, label %%%s", c, body_label, end_label);
+        place_label(end_label);
+        return;
+    }
+    case ND_FOR: {
+        const char *cond_label = new_label("for.cond");
+        const char *body_label = new_label("for.body");
+        const char *inc_label = new_label("for.inc");
+        const char *end_label = new_label("for.end");
+        if (n->init) gen_stmt(n->init);
+        emit_label(cond_label);
+        if (n->cond) {
+            const char *c = gen_cond(n->cond);
+            emit_term("br i1 %s, label %%%s, label %%%s", c, body_label, end_label);
+        } else {
+            emit_term("br label %%%s", body_label);
         }
-
-        case NODE_FUNCTION_DECL: {
-            FunctionDeclNode *func = (FunctionDeclNode*)node;
-            FILE *output = generator->output_file;
-            
-            TypeInfo *return_type = create_basic_type(TYPE_INT);
-            if (strcmp(func->return_type, "void") == 0) {
-                return_type = create_basic_type(TYPE_VOID);
-            } else if (strcmp(func->return_type, "char") == 0) {
-                return_type = create_basic_type(TYPE_CHAR);
+        place_label(body_label);
+        break_stack[loop_depth] = end_label;
+        continue_stack[loop_depth++] = inc_label;
+        gen_stmt(n->body);
+        loop_depth--;
+        emit_label(inc_label);
+        if (n->inc) gen_expr(n->inc);
+        emit_term("br label %%%s", cond_label);
+        place_label(end_label);
+        return;
+    }
+    case ND_RETURN: {
+        Type *ret = cur_fn->ty->ret;
+        if (n->lhs) {
+            const char *v = gen_expr(n->lhs);
+            if (ret->kind == TY_VOID) {
+                emit_term("ret void");
+                return;
             }
-            
-            add_function(generator, func->name, return_type);
-            
-            fprintf(output, "define %s @%s(", type_to_llvm(return_type), func->name);
-
-            generator->var_count = 0;
-            
-            for (int i = 0; i < func->parameter_count; i++) {
-                if (i > 0) fprintf(output, ", ");
-                
-                TypeInfo *param_type = create_basic_type(TYPE_INT);
-                if (strcmp(func->parameters[i].type, "char") == 0) {
-                    param_type = create_basic_type(TYPE_CHAR);
-                }
-                
-                fprintf(output, "%s %%%s", type_to_llvm(param_type), func->parameters[i].name);
-                
-                generator->current_function->params[i].type = param_type;
-                strncpy(generator->current_function->params[i].name, func->parameters[i].name, MAX_TOKEN_LEN - 1);
-                generator->current_function->params[i].name[MAX_TOKEN_LEN - 1] = '\0';
-                strcpy(generator->current_function->params[i].reg, func->parameters[i].name);
-                generator->current_function->param_count++;
-                
-                add_local_var(generator, func->parameters[i].name, param_type, 0);
-            }
-            
-            fprintf(output, ") {\n");
-            fprintf(output, "entry:\n");
-
-            if (func->body) {
-                if (!generate_node(generator, func->body, NULL, 0)) {
-                    return 0;
-                }
-            }
-
-            if (return_type->type == TYPE_VOID) {
-                fprintf(output, "  ret void\n");
-            } else {
-                fprintf(output, "  ret %s 0\n", type_to_llvm(return_type));
-            }
-
-            fprintf(output, "}\n\n");
-            generator->current_function = NULL;
-            return 1;
+            emit_term("ret %s %s", llty(ret), v);
+        } else {
+            emit_term("ret void");
         }
-
-        case NODE_VARIABLE_DECL: {
-            VariableDeclNode *var = (VariableDeclNode*)node;
-            FILE *output = generator->output_file;
-            
-            TypeInfo *var_type = create_basic_type(TYPE_INT);
-            if (strcmp(var->type, "char") == 0) {
-                var_type = create_basic_type(TYPE_CHAR);
-            }
-            
-            fprintf(output, "  %%%s = alloca %s\n", var->name, type_to_llvm(var_type));
-            add_local_var(generator, var->name, var_type, 1);
-
-            if (var->initializer) {
-                char init_reg[32];
-                if (!generate_node(generator, var->initializer, init_reg, sizeof(init_reg))) {
-                    return 0;
-                }
-                
-                VarInfo *var_info = find_var(generator, var->name);
-                if (var_info) {
-                    fprintf(output, "  store %s %%%s, %s* %%%s\n", 
-                            type_to_llvm(var_type), init_reg, 
-                            type_to_llvm(var_type), var->name);
-                }
-            } else {
-                fprintf(output, "  store %s 0, %s* %%%s\n", 
-                        type_to_llvm(var_type), type_to_llvm(var_type), var->name);
-            }
-
-            return 1;
-        }
-
-        case NODE_COMPOUND_STMT: {
-            CompoundStmtNode *compound = (CompoundStmtNode*)node;
-            
-            for (int i = 0; i < compound->statement_count; i++) {
-                if (!generate_node(generator, compound->statements[i], NULL, 0)) {
-                    return 0;
-                }
-            }
-            
-            return 1;
-        }
-
-        case NODE_EXPRESSION_STMT: {
-            ExprStmtNode *expr_stmt = (ExprStmtNode*)node;
-            
-            if (expr_stmt->expression) {
-                char expr_reg[32];
-                return generate_node(generator, expr_stmt->expression, expr_reg, sizeof(expr_reg));
-            }
-            
-            return 1;
-        }
-
-        case NODE_IF_STMT: {
-            IfStmtNode *if_stmt = (IfStmtNode*)node;
-            FILE *output = generator->output_file;
-            
-            char cond_reg[32];
-            if (!generate_node(generator, if_stmt->condition, cond_reg, sizeof(cond_reg))) {
-                return 0;
-            }
-            
-            char then_label[32], else_label[32], end_label[32];
-            generate_label(generator, then_label, sizeof(then_label));
-            generate_label(generator, else_label, sizeof(else_label));
-            generate_label(generator, end_label, sizeof(end_label));
-            
-            fprintf(output, "  br i1 %%%s, label %%%s, label %%%s\n", 
-                    cond_reg, then_label, 
-                    if_stmt->else_branch ? else_label : end_label);
-            
-            fprintf(output, "\n%s:\n", then_label);
-            if (!generate_node(generator, if_stmt->then_branch, NULL, 0)) {
-                return 0;
-            }
-            fprintf(output, "  br label %%%s\n", end_label);
-            
-            if (if_stmt->else_branch) {
-                fprintf(output, "\n%s:\n", else_label);
-                if (!generate_node(generator, if_stmt->else_branch, NULL, 0)) {
-                    return 0;
-                }
-                fprintf(output, "  br label %%%s\n", end_label);
-            }
-            
-            fprintf(output, "\n%s:\n", end_label);
-            
-            return 1;
-        }
-
-        case NODE_WHILE_STMT: {
-            WhileStmtNode *while_stmt = (WhileStmtNode*)node;
-            FILE *output = generator->output_file;
-            
-            char cond_label[32], body_label[32], end_label[32];
-            generate_label(generator, cond_label, sizeof(cond_label));
-            generate_label(generator, body_label, sizeof(body_label));
-            generate_label(generator, end_label, sizeof(end_label));
-            
-            fprintf(output, "  br label %%%s\n", cond_label);
-            
-            fprintf(output, "\n%s:\n", cond_label);
-            char cond_reg[32];
-            if (!generate_node(generator, while_stmt->condition, cond_reg, sizeof(cond_reg))) {
-                return 0;
-            }
-            
-            fprintf(output, "  br i1 %%%s, label %%%s, label %%%s\n", 
-                    cond_reg, body_label, end_label);
-            
-            fprintf(output, "\n%s:\n", body_label);
-            if (!generate_node(generator, while_stmt->body, NULL, 0)) {
-                return 0;
-            }
-            fprintf(output, "  br label %%%s\n", cond_label);
-            
-            fprintf(output, "\n%s:\n", end_label);
-            
-            return 1;
-        }
-
-        case NODE_FOR_STMT: {
-            ForStmtNode *for_stmt = (ForStmtNode*)node;
-            FILE *output = generator->output_file;
-            
-            // Generate initializer
-            if (for_stmt->initializer && !generate_node(generator, for_stmt->initializer, NULL, 0)) {
-                return 0;
-            }
-            
-            char cond_label[32], body_label[32], incr_label[32], end_label[32];
-            generate_label(generator, cond_label, sizeof(cond_label));
-            generate_label(generator, body_label, sizeof(body_label));
-            generate_label(generator, incr_label, sizeof(incr_label));
-            generate_label(generator, end_label, sizeof(end_label));
-            
-            fprintf(output, "  br label %%%s\n", cond_label);
-            
-            fprintf(output, "\n%s:\n", cond_label);
-            if (for_stmt->condition) {
-                char cond_reg[32];
-                if (!generate_node(generator, for_stmt->condition, cond_reg, sizeof(cond_reg))) {
-                    return 0;
-                }
-                fprintf(output, "  br i1 %%%s, label %%%s, label %%%s\n", 
-                        cond_reg, body_label, end_label);
-            } else {
-                fprintf(output, "  br label %%%s\n", body_label);
-            }
-            
-            fprintf(output, "\n%s:\n", body_label);
-            if (!generate_node(generator, for_stmt->body, NULL, 0)) {
-                return 0;
-            }
-            fprintf(output, "  br label %%%s\n", incr_label);
-            
-            fprintf(output, "\n%s:\n", incr_label);
-            if (for_stmt->increment && !generate_node(generator, for_stmt->increment, NULL, 0)) {
-                return 0;
-            }
-            fprintf(output, "  br label %%%s\n", cond_label);
-            
-            fprintf(output, "\n%s:\n", end_label);
-            
-            return 1;
-        }
-
-        case NODE_RETURN_STMT: {
-            ReturnStmtNode *return_stmt = (ReturnStmtNode*)node;
-            FILE *output = generator->output_file;
-            
-            if (return_stmt->value) {
-                char value_reg[32];
-                if (!generate_node(generator, return_stmt->value, value_reg, sizeof(value_reg))) {
-                    return 0;
-                }
-                
-                TypeInfo *return_type = generator->current_function->return_type;
-                fprintf(output, "  ret %s %%%s\n", type_to_llvm(return_type), value_reg);
-            } else {
-                fprintf(output, "  ret void\n");
-            }
-            
-            return 1;
-        }
-
-        case NODE_BINARY_EXPR: {
-            BinaryExprNode *binary = (BinaryExprNode*)node;
-            FILE *output = generator->output_file;
-            
-            if (!result_reg || result_size == 0) {
-                set_error(generator, "No result register provided for binary expression");
-                return 0;
-            }
-            
-            char left_reg[32], right_reg[32];
-            if (!generate_node(generator, binary->left, left_reg, sizeof(left_reg)) ||
-                !generate_node(generator, binary->right, right_reg, sizeof(right_reg))) {
-                return 0;
-            }
-            
-            if (strcmp(binary->operator, "+") == 0) {
-                fprintf(output, "  %%%s = add i32 %%%s, %%%s\n", result_reg, left_reg, right_reg);
-            } else if (strcmp(binary->operator, "-") == 0) {
-                fprintf(output, "  %%%s = sub i32 %%%s, %%%s\n", result_reg, left_reg, right_reg);
-            } else if (strcmp(binary->operator, "*") == 0) {
-                fprintf(output, "  %%%s = mul i32 %%%s, %%%s\n", result_reg, left_reg, right_reg);
-            } else if (strcmp(binary->operator, "/") == 0) {
-                fprintf(output, "  %%%s = sdiv i32 %%%s, %%%s\n", result_reg, left_reg, right_reg);
-            } else if (strcmp(binary->operator, "==") == 0) {
-                fprintf(output, "  %%%s = icmp eq i32 %%%s, %%%s\n", result_reg, left_reg, right_reg);
-            } else if (strcmp(binary->operator, "!=") == 0) {
-                fprintf(output, "  %%%s = icmp ne i32 %%%s, %%%s\n", result_reg, left_reg, right_reg);
-            } else if (strcmp(binary->operator, "<") == 0) {
-                fprintf(output, "  %%%s = icmp slt i32 %%%s, %%%s\n", result_reg, left_reg, right_reg);
-            } else if (strcmp(binary->operator, "<=") == 0) {
-                fprintf(output, "  %%%s = icmp sle i32 %%%s, %%%s\n", result_reg, left_reg, right_reg);
-            } else if (strcmp(binary->operator, ">") == 0) {
-                fprintf(output, "  %%%s = icmp sgt i32 %%%s, %%%s\n", result_reg, left_reg, right_reg);
-            } else if (strcmp(binary->operator, ">=") == 0) {
-                fprintf(output, "  %%%s = icmp sge i32 %%%s, %%%s\n", result_reg, left_reg, right_reg);
-            } else {
-                set_error(generator, "Unsupported binary operator");
-                return 0;
-            }
-            
-            // Convert boolean results to i32
-            if (strncmp(binary->operator, "=", 1) == 0 || 
-                strncmp(binary->operator, "!", 1) == 0 || 
-                strncmp(binary->operator, "<", 1) == 0 || 
-                strncmp(binary->operator, ">", 1) == 0) {
-                char bool_reg[32];
-                strcpy(bool_reg, result_reg);
-                generate_temp(generator, result_reg, result_size);
-                fprintf(output, "  %%%s = zext i1 %%%s to i32\n", result_reg, bool_reg);
-            }
-            
-            return 1;
-        }
-
-        case NODE_UNARY_EXPR: {
-            UnaryExprNode *unary = (UnaryExprNode*)node;
-            FILE *output = generator->output_file;
-            
-            if (!result_reg || result_size == 0) {
-                set_error(generator, "No result register provided for unary expression");
-                return 0;
-            }
-            
-            char operand_reg[32];
-            if (!generate_node(generator, unary->operand, operand_reg, sizeof(operand_reg))) {
-                return 0;
-            }
-            
-            if (strcmp(unary->operator, "-") == 0) {
-                fprintf(output, "  %%%s = sub i32 0, %%%s\n", result_reg, operand_reg);
-            } else if (strcmp(unary->operator, "!") == 0) {
-                char cmp_reg[32];
-                generate_temp(generator, cmp_reg, sizeof(cmp_reg));
-                fprintf(output, "  %%%s = icmp eq i32 %%%s, 0\n", cmp_reg, operand_reg);
-                fprintf(output, "  %%%s = zext i1 %%%s to i32\n", result_reg, cmp_reg);
-            } else {
-                set_error(generator, "Unsupported unary operator");
-                return 0;
-            }
-            
-            return 1;
-        }
-
-        case NODE_CALL_EXPR: {
-            CallExprNode *call = (CallExprNode*)node;
-            FILE *output = generator->output_file;
-            
-            char arg_regs[16][32];
-            for (int i = 0; i < call->argument_count && i < 16; i++) {
-                if (!generate_node(generator, call->arguments[i], arg_regs[i], sizeof(arg_regs[i]))) {
-                    return 0;
-                }
-            }
-            
-            FunctionInfo *func = find_function(generator, call->callee);
-            
-            TypeInfo *return_type = create_basic_type(TYPE_INT); // Default
-            if (func) {
-                return_type = func->return_type;
-            }
-            
-            if (result_reg && result_size > 0 && return_type->type != TYPE_VOID) {
-                fprintf(output, "  %%%s = call %s @%s(", result_reg, type_to_llvm(return_type), call->callee);
-            } else {
-                fprintf(output, "  call %s @%s(", type_to_llvm(return_type), call->callee);
-            }
-            
-            for (int i = 0; i < call->argument_count && i < 16; i++) {
-                if (i > 0) fprintf(output, ", ");
-                fprintf(output, "i32 %%%s", arg_regs[i]);
-            }
-            fprintf(output, ")\n");
-            
-            return 1;
-        }
-        
-        case NODE_ASSIGNMENT_EXPR: {
-            AssignmentExprNode *assign = (AssignmentExprNode*)node;
-            FILE *output = generator->output_file;
-            
-            if (assign->target->type != NODE_IDENTIFIER) {
-                set_error(generator, "Assignment target must be an identifier");
-                return 0;
-            }
-            
-            IdentifierNode *id = (IdentifierNode*)assign->target;
-            VarInfo *var = find_var(generator, id->name);
-            if (!var) {
-                set_error(generator, "Undefined variable in assignment");
-                return 0;
-            }
-            
-            char value_reg[32];
-            if (!generate_node(generator, assign->value, value_reg, sizeof(value_reg))) {
-                return 0;
-            }
-            
-            fprintf(output, "  store %s %%%s, %s* %%%s\n", 
-                    type_to_llvm(var->type), value_reg, 
-                    type_to_llvm(var->type), id->name);
-            
-            if (result_reg && result_size > 0) {
-                strcpy(result_reg, value_reg);
-            }
-            
-            return 1;
-        }
-        
-        case NODE_IDENTIFIER: {
-            IdentifierNode *identifier = (IdentifierNode*)node;
-            FILE *output = generator->output_file;
-            
-            if (!result_reg || result_size == 0) {
-                set_error(generator, "No result register provided for identifier");
-                return 0;
-            }
-            
-            VarInfo *var = find_var(generator, identifier->name);
-            if (!var) {
-                set_error(generator, "Undefined variable");
-                return 0;
-            }
-            
-            if (var->is_alloca) {
-                fprintf(output, "  %%%s = load %s, %s* %%%s\n", 
-                        result_reg, type_to_llvm(var->type), 
-                        type_to_llvm(var->type), var->name);
-            } else {
-                strcpy(result_reg, var->reg);
-            }
-            
-            return 1;
-        }
-        
-        case NODE_NUMBER_LITERAL: {
-            NumberLiteralNode *number = (NumberLiteralNode*)node;
-            FILE *output = generator->output_file;
-            
-            if (!result_reg || result_size == 0) {
-                set_error(generator, "No result register provided for number literal");
-                return 0;
-            }
-            
-            fprintf(output, "  %%%s = add i32 %s, 0\n", result_reg, number->value);
-            
-            return 1;
-        }
-        
-        case NODE_STRING_LITERAL: {
-            StringLiteralNode *string = (StringLiteralNode*)node;
-            FILE *output = generator->output_file;
-            
-            if (!result_reg || result_size == 0) {
-                set_error(generator, "No result register provided for string literal");
-                return 0;
-            }
-            
-            static int str_counter = 0;
-            char str_name[32];
-            snprintf(str_name, sizeof(str_name), "str.%d", str_counter++);
-            
-            // Remove surrounding quotes and handle escapes
-            char processed[MAX_TOKEN_LEN];
-            int len = 0;
-            for (int i = 1; i < strlen(string->value) - 1 && len < MAX_TOKEN_LEN - 1; i++) {
-                if (string->value[i] == '\\') {
-                    i++;
-                    switch (string->value[i]) {
-                        case 'n': processed[len++] = '\n'; break;
-                        case 't': processed[len++] = '\t'; break;
-                        case 'r': processed[len++] = '\r'; break;
-                        case '0': processed[len++] = '\0'; break;
-                        default: processed[len++] = string->value[i];
-                    }
-                } else {
-                    processed[len++] = string->value[i];
-                }
-            }
-            processed[len] = '\0';
-            
-            // Add null terminator for strings
-            processed[len++] = '\0';
-            
-            // Define string constant
-            fprintf(output, "@%s = private constant [%d x i8] c\"", str_name, len);
-            for (int i = 0; i < len; i++) {
-                if (processed[i] == '\n') fprintf(output, "\\0A");
-                else if (processed[i] == '\t') fprintf(output, "\\09");
-                else if (processed[i] == '\r') fprintf(output, "\\0D");
-                else if (processed[i] == '\0') fprintf(output, "\\00");
-                else if (processed[i] == '\"') fprintf(output, "\\22");
-                else if (processed[i] == '\\') fprintf(output, "\\5C");
-                else fprintf(output, "%c", processed[i]);
-            }
-            fprintf(output, "\"\n");
-            
-            // Get pointer to string
-            fprintf(output, "  %%%s = getelementptr [%d x i8], [%d x i8]* @%s, i32 0, i32 0\n", 
-                    result_reg, len, len, str_name);
-            
-            return 1;
-        }
-        
-        default:
-            set_error(generator, "Unsupported node type for code generation");
-            return 0;
+        return;
+    }
+    case ND_BREAK:
+        emit_term("br label %%%s", break_stack[loop_depth - 1]);
+        return;
+    case ND_CONTINUE:
+        emit_term("br label %%%s", continue_stack[loop_depth - 1]);
+        return;
+    default:
+        fatal("internal error: cannot generate statement %s", node_kind_name(n->kind));
     }
 }
 
-static void set_error(CodeGenerator *generator, const char *message) {
-    generator->has_error = 1;
-    snprintf(generator->error_message, sizeof(generator->error_message), 
-             "Code generation error: %s", message);
-    fprintf(stderr, "%s\n", generator->error_message);
-} 
+/* ------------------------------------------------------------------ */
+/* Functions and globals                                               */
+/* ------------------------------------------------------------------ */
+
+static void gen_function(StrBuf *module, Obj *fn) {
+    StrBuf body;
+    sb_init(&body);
+    out = &body;
+    cur_fn = fn;
+    tmp_id = 0;
+    label_id = 0;
+    loop_depth = 0;
+    terminated = 0;
+    Type *ft = fn->ty;
+
+    sb_printf(module, "define %s%s %s(", fn->is_static ? "internal " : "", llty(ft->ret), fn->ir_name);
+    for (int i = 0; i < fn->nparams; i++)
+        sb_printf(module, "%s%s %%.p%d", i ? ", " : "", llty(fn->params[i]->ty), i);
+    sb_puts(module, ") {\n");
+
+    place_label("entry");
+    for (int i = 0; i < fn->locals.len; i++) {
+        Obj *v = fn->locals.items[i];
+        emit("%s = alloca %s, align %d", v->ir_name, llty(v->ty), v->ty->align);
+    }
+    for (int i = 0; i < fn->nparams; i++) store(fn->params[i]->ty, xformat("%%.p%d", i), fn->params[i]->ir_name);
+
+    gen_stmt(fn->body);
+
+    if (!terminated) {
+        if (ft->ret->kind == TY_VOID) emit_term("ret void");
+        else emit_term("ret %s %s", llty(ft->ret), zero_of(ft->ret)); /* main returns 0 */
+    }
+    sb_puts(module, body.data);
+    sb_puts(module, "}\n\n");
+    sb_free(&body);
+    out = NULL;
+}
+
+static void const_init(StrBuf *sb, Type *ty, Node *init) {
+    if (!init) {
+        sb_puts(sb, zero_of(ty));
+        return;
+    }
+    if (ty->kind == TY_ARRAY) {
+        if (init->kind == ND_STR) {
+            escape_bytes(sb, init->str, init->str_len, ty->array_len);
+            return;
+        }
+        sb_putc(sb, '[');
+        for (long i = 0; i < ty->array_len; i++) {
+            sb_printf(sb, "%s%s ", i ? ", " : "", llty(ty->base));
+            const_init(sb, ty->base, i < init->items.len ? init->items.items[i] : NULL);
+        }
+        sb_putc(sb, ']');
+        return;
+    }
+    if (init->kind == ND_STR) {
+        sb_puts(sb, string_global(init));
+        return;
+    }
+    long long v = init->ival;
+    if (ty->kind == TY_PTR) {
+        sb_puts(sb, v ? xformat("inttoptr (i64 %lld to ptr)", v) : "null");
+        return;
+    }
+    if (ty->kind == TY_CHAR) v = (signed char)v;
+    else if (ty->kind == TY_INT) v = (int)v;
+    sb_printf(sb, "%lld", v);
+}
+
+static void gen_global(StrBuf *sb, Obj *g) {
+    if (!g->is_defined) {
+        if (g->is_used) sb_printf(sb, "%s = external global %s\n", g->ir_name, llty(g->ty));
+        return;
+    }
+    sb_printf(sb, "%s = %sglobal %s ", g->ir_name, g->is_static ? "internal " : "", llty(g->ty));
+    const_init(sb, g->ty, g->init);
+    sb_printf(sb, ", align %d\n", g->ty->align);
+}
+
+static void gen_declaration(StrBuf *sb, Obj *fn) {
+    Type *ft = fn->ty;
+    sb_printf(sb, "declare %s %s(", llty(ft->ret), fn->ir_name);
+    for (int i = 0; i < ft->nparams; i++) sb_printf(sb, "%s%s", i ? ", " : "", llty(ft->params[i]));
+    if (ft->variadic || !ft->has_proto) sb_puts(sb, ft->nparams ? ", ..." : "...");
+    sb_puts(sb, ")\n");
+}
+
+char *generate_ir(Program *prog, const CodegenOptions *opts) {
+    StrBuf module, globals, funcs;
+    sb_init(&module);
+    sb_init(&globals);
+    sb_init(&funcs);
+    sb_init(&consts);
+    str_id = 0;
+
+    const char *src = opts && opts->source_name ? opts->source_name : "<stdin>";
+    sb_printf(&module, "; ModuleID = '%s'\nsource_filename = \"%s\"\n", src, src);
+    if (opts && opts->target_triple) sb_printf(&module, "target triple = \"%s\"\n", opts->target_triple);
+    sb_putc(&module, '\n');
+
+    for (int i = 0; i < prog->globals.len; i++) gen_global(&globals, prog->globals.items[i]);
+    for (int i = 0; i < prog->functions.len; i++) {
+        Obj *fn = prog->functions.items[i];
+        if (fn->is_defined) gen_function(&funcs, fn);
+    }
+
+    sb_puts(&module, globals.data);
+    sb_puts(&module, consts.data);
+    if (globals.len || consts.len) sb_putc(&module, '\n');
+    sb_puts(&module, funcs.data);
+    for (int i = 0; i < prog->functions.len; i++) {
+        Obj *fn = prog->functions.items[i];
+        if (!fn->is_defined && fn->is_used) gen_declaration(&module, fn);
+    }
+
+    sb_free(&globals);
+    sb_free(&funcs);
+    sb_free(&consts);
+    return module.data; /* ownership passes to the caller */
+}
